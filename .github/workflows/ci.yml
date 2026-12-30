@@ -10,10 +10,11 @@ jobs:
   test-cli-and-ios:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
+          package-manager-cache: false
       - name: Check iOS script and import package
         run: |
           node --input-type=module --check < MomentumIOS/Momentum.js
@@ -27,7 +28,7 @@ jobs:
   build-macos:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Compile and sign Momentum.app
         run: bash MomentumMac/scripts/build-app.sh
       - name: Verify code signature
