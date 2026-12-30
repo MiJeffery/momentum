@@ -5,7 +5,7 @@
 /**
  * Momentum for iOS (Scriptable)
  * - Home Screen Widget (Small / Medium / Large): Today's tasks, multi-day spans & checklist progress
- * - Interactive In-App UI: View Today / Week / All / Notes, toggle done, check off [ ] items,
+ * - Interactive In-App UI: View Day / Week / Month / Notes, toggle done, check off [ ] items,
  *   add tasks/notes, edit markdown content, and auto-sync with Momentum cloud (Cloudflare D1).
  */
 
@@ -124,7 +124,7 @@ async function apiRequest(server, path, method, body, token) {
   if (token) headers.Authorization = `Bearer ${token}`;
   req.headers = headers;
   if (body !== undefined) req.body = JSON.stringify(body);
-  req.timeoutInterval = 15;
+  req.timeoutInterval = config.runsInWidget ? 4 : 15;
   const json = await req.loadJSON();
   const status = req.response ? req.response.statusCode : 200;
   if (status >= 400) {
@@ -175,115 +175,257 @@ async function syncWithCloud(cache) {
   }
 }
 
-// ============== Home Screen Widget Renderer ==============
-async function buildWidget(cache) {
-  await syncWithCloud(cache);
-  const w = new ListWidget();
-  w.url = URLScheme.forRunningScript();
-  w.backgroundColor = Color.dynamic(new Color('#FFFFFF'), new Color('#1C1C1E'));
-  w.setPadding(14, 15, 14, 15);
+const chinese = Device.language().toLowerCase().startsWith('zh');
+const tr = (en, zh) => chinese ? zh : en;
 
-  const today = todayStr();
-  const family = config.widgetFamily || 'medium';
-  const maxRows = family === 'small' ? 3 : family === 'large' ? 9 : 4;
-
-  const creds = getCreds();
-  const items = activeItems(cache);
-  const todayTasks = items.filter((i) => i.type === 'task' && !i.done && i.startDate <= today && i.endDate >= today);
-  const doneToday = items.filter((i) => i.type === 'task' && i.done && i.startDate <= today && i.endDate >= today);
-
-  // Header
-  const header = w.addStack();
-  header.layoutHorizontally();
-  header.centerAlignContent();
-
-  const title = header.addText(family === 'small' ? shortMD(today) : `Momentum · ${shortMD(today)}`);
-  title.font = Font.semiboldSystemFont(family === 'small' ? 13 : 14);
-  title.textColor = Color.dynamic(new Color('#1D1D1F'), new Color('#F5F5F7'));
-
-  header.addSpacer();
-
-  const badge = header.addText(creds.token ? `${todayTasks.length}` : 'Sign in');
-  badge.font = Font.mediumSystemFont(12);
-  badge.textColor = creds.token ? new Color('#2973F0') : Color.gray();
-
-  w.addSpacer(8);
-
-  if (!creds.token) {
-    const hint = w.addText('Tap to sign in and sync your tasks.');
-    hint.font = Font.systemFont(12);
-    hint.textColor = Color.gray();
-    w.addSpacer();
-    return w;
-  }
-
-  if (todayTasks.length === 0) {
-    const empty = w.addText(doneToday.length > 0 ? `All ${doneToday.length} tasks done today` : 'Clear schedule today');
-    empty.font = Font.systemFont(13);
-    empty.textColor = Color.gray();
-    w.addSpacer();
-    return w;
-  }
-
-  for (const task of todayTasks.slice(0, maxRows)) {
-    const row = w.addStack();
-    row.layoutHorizontally();
-    row.centerAlignContent();
-    row.spacing = 7;
-
-    const dot = row.addText('●');
-    dot.font = Font.systemFont(9);
-    dot.textColor = new Color(COLOR_HEX[task.color] || COLOR_HEX.blue);
-
-    const t = row.addText(task.title || 'Untitled');
-    t.font = Font.mediumSystemFont(13);
-    t.textColor = Color.dynamic(new Color('#1D1D1F'), new Color('#F5F5F7'));
-    t.lineLimit = 1;
-
-    row.addSpacer();
-
-    const stats = checkStats(task.content);
-    if (stats.total > 0 && family !== 'small') {
-      const ratio = row.addText(`${stats.done}/${stats.total}`);
-      ratio.font = Font.regularMonospacedSystemFont(11);
-      ratio.textColor = Color.gray();
-    } else if (task.startDate !== task.endDate && family !== 'small') {
-      const span = row.addText(`${shortMD(task.startDate)}–${shortMD(task.endDate)}`);
-      span.font = Font.systemFont(11);
-      span.textColor = Color.gray();
-    }
-
-    w.addSpacer(5);
-  }
-
-  if (todayTasks.length > maxRows) {
-    const more = w.addText(`+${todayTasks.length - maxRows} more`);
-    more.font = Font.systemFont(11);
-    more.textColor = Color.gray();
-  }
-
-  w.addSpacer();
-  return w;
+function runURL(parameters = {}) {
+  const base = URLScheme.forRunningScript();
+  const query = Object.entries(parameters)
+    .map(([key, value]) => `${encodeURIComponent(key)}=${encodeURIComponent(value)}`).join('&');
+  return query ? base + (base.includes('?') ? '&' : '?') + query : base;
 }
 
-// ============== Interactive iOS App (UITable) ==============
+// ============== Home Screen Widgets ==============
+function widgetRing(done, total) {
+  // Draw only the track and arc. Native labels keep adapting to light/dark mode.
+  const ctx = new DrawContext();
+  ctx.size = new Size(40, 40);
+  ctx.respectScreenScale = true;
+  ctx.opaque = false;
+  ctx.setLineWidth(4);
+  ctx.setStrokeColor(new Color(COLOR_HEX.blue, 0.16));
+  ctx.strokeEllipse(new Rect(3, 3, 34, 34));
+  if (done) {
+    const color = new Color(done === total ? COLOR_HEX.green : COLOR_HEX.blue);
+    const path = new Path();
+    const steps = Math.ceil(64 * done / total);
+    ctx.setFillColor(color);
+    for (let i = 0; i <= steps; i++) {
+      const angle = 2 * Math.PI * i / steps * done / total;
+      const x = 20 + 17 * Math.sin(angle);
+      const y = 20 - 17 * Math.cos(angle);
+      if (!i) path.move(new Point(x, y));
+      else path.addLine(new Point(x, y));
+      if (!i || i === steps) ctx.fillEllipse(new Rect(x - 2, y - 2, 4, 4));
+    }
+    ctx.addPath(path);
+    ctx.setStrokeColor(color);
+    ctx.strokePath();
+  }
+  return ctx.getImage();
+}
+
+function widgetWeek(widget, tasks, today, weekday, labels, text, colors) {
+  const days = Array.from({ length: 7 }, (_, i) => addDays(today, i - weekday));
+  const header = widget.addStack();
+  header.layoutHorizontally();
+  for (let i = 0; i < days.length; i++) {
+    const selected = days[i] === today;
+    header.addSpacer();
+    const cell = header.addStack();
+    cell.layoutVertically();
+    cell.size = new Size(32, 42);
+    if (selected) {
+      cell.backgroundColor = new Color(COLOR_HEX.blue, 0.12);
+      cell.cornerRadius = 10;
+    }
+    cell.addSpacer();
+    const day = cell.addStack();
+    day.addSpacer();
+    text(day, labels[i], Font.mediumSystemFont(10), selected ? colors.blue : colors.secondary);
+    day.addSpacer();
+    cell.addSpacer(2);
+    const date = cell.addStack();
+    date.addSpacer();
+    text(date, String(Number(days[i].slice(-2))), Font.semiboldSystemFont(15), selected ? colors.blue : colors.primary);
+    date.addSpacer();
+    cell.addSpacer();
+    header.addSpacer();
+  }
+
+  // Clip to Monday–Sunday, then pack overlapping segments into separate lanes.
+  // As on the Mac, earlier tasks in the user's sort order get the first lane.
+  const lanes = [[], [], []];
+  for (const task of tasks) {
+    const start = days.findIndex(d => task.startDate <= d && d <= task.endDate);
+    if (start < 0) continue;
+    let end = start;
+    while (end < 6 && days[end + 1] <= task.endDate) end++;
+    const lane = lanes.find(row => row.every(bar => bar.end < start || bar.start > end));
+    if (lane) lane.push({ start, end, task });
+  }
+  const count = lanes.filter(row => row.length).length;
+  if (!count) return;
+  const ctx = new DrawContext();
+  ctx.size = new Size(350, count * 9);
+  ctx.respectScreenScale = true;
+  ctx.opaque = false;
+  lanes.forEach((lane, i) => {
+    for (const { start, end, task } of lane) {
+      const path = new Path();
+      const left = 50 * start + (task.startDate < days[0] ? 0 : 3);
+      const right = 50 * (end + 1) - (task.endDate > days[6] ? 0 : 3);
+      path.addRoundedRect(new Rect(left, i * 9, right - left, 6), 3, 3);
+      ctx.addPath(path);
+      ctx.setFillColor(new Color(COLOR_HEX[task.color] || COLOR_HEX.blue, task.done ? 0.24 : 0.9));
+      ctx.fillPath();
+    }
+  });
+  widget.addSpacer(5);
+  widget.addImage(ctx.getImage());
+}
+
+function buildWidget(cache, family = config.widgetFamily || 'medium') {
+  const widget = new ListWidget();
+  widget.url = runURL();
+  widget.setPadding(13, 15, 13, 15);
+  widget.backgroundColor = Color.dynamic(new Color('#FFFFFF'), new Color('#1C1C1E'));
+  const colors = {
+    primary: Color.dynamic(new Color('#17191C'), new Color('#F6F7F9')),
+    secondary: Color.dynamic(new Color('#70757F'), new Color('#A5A9B1')),
+    blue: Color.dynamic(new Color(COLOR_HEX.blue), new Color('#73ABFF')),
+    rule: Color.dynamic(new Color('#E5E7EB'), new Color('#38383A'))
+  };
+  function text(parent, value, font, color, lines = 1) {
+    const label = parent.addText(value);
+    label.font = font;
+    label.textColor = color;
+    label.lineLimit = lines;
+    label.minimumScaleFactor = 0.85;
+  }
+  function divider() {
+    const rule = widget.addStack();
+    rule.size = new Size(0, 0.5);
+    rule.backgroundColor = colors.rule;
+    rule.addSpacer();
+  }
+
+  const now = new Date();
+  const today = formatDate(now);
+  const weekday = (now.getDay() + 6) % 7;
+  const names = tr(['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'], Array.from('一二三四五六日'));
+  const month = 'Jan Feb Mar Apr May Jun Jul Aug Sep Oct Nov Dec'.split(' ')[now.getMonth()];
+  const date = tr(`${month} ${now.getDate()}`, `${now.getMonth() + 1}月${now.getDate()}日`);
+  const dayName = tr(names[weekday], '周' + names[weekday]);
+  const small = family === 'small';
+  const large = family === 'large';
+  const tasks = activeItems(cache).filter(i => i.type === 'task');
+  const scheduled = tasks.filter(i => i.startDate <= today && today <= i.endDate);
+  const pending = scheduled.filter(i => !i.done);
+  const done = scheduled.length - pending.length;
+  const limit = small ? 1 : large ? 5 : 3;
+  const extra = pending.length - limit;
+  const empty = done ? tr('All done', '全部完成') : tr('No plans today', '今天暂无安排');
+  const heading = widget.addStack();
+  heading.centerAlignContent();
+  if (small) {
+    const stack = heading.addStack();
+    stack.layoutVertically();
+    text(stack, tr(dayName + ' · ' + month, now.getMonth() + 1 + '月 · ' + dayName), Font.semiboldSystemFont(12), colors.blue);
+    text(stack, String(now.getDate()), Font.boldSystemFont(30), colors.primary);
+    heading.addSpacer();
+    if (scheduled.length) {
+      const progress = heading.addStack();
+      progress.backgroundImage = widgetRing(done, scheduled.length);
+      progress.size = new Size(40, 40);
+      progress.centerAlignContent();
+      progress.addSpacer();
+      const count = scheduled.length < 100 ? `${done}/${scheduled.length}` : Math.round(done * 100 / scheduled.length) + '%';
+      text(progress, count, Font.semiboldSystemFont(10), colors.blue);
+      progress.addSpacer();
+    }
+  } else {
+    text(heading, date, Font.boldSystemFont(large ? 20 : 18), colors.primary);
+    heading.addSpacer(6);
+    text(heading, dayName, Font.semiboldSystemFont(13), colors.blue);
+    heading.addSpacer();
+    if (extra > 0) {
+      text(heading, tr('+' + extra + ' more', '还有 ' + extra + ' 项'), Font.mediumSystemFont(11), colors.secondary);
+      heading.addSpacer(8);
+    }
+    if (scheduled.length) {
+      heading.addImage(widgetRing(done, scheduled.length)).imageSize = new Size(19, 19);
+      heading.addSpacer(4);
+      text(heading, `${done}/${scheduled.length}`, Font.semiboldSystemFont(12), colors.secondary);
+      heading.addSpacer(10);
+    }
+    const plus = heading.addStack();
+    plus.url = runURL({ action: 'new' });
+    plus.size = new Size(28, 28);
+    plus.cornerRadius = 14;
+    plus.backgroundColor = new Color(COLOR_HEX.blue, 0.12);
+    plus.centerAlignContent();
+    plus.addSpacer();
+    text(plus, '+', Font.mediumSystemFont(21), colors.blue);
+    plus.addSpacer();
+  }
+  if (large) {
+    widget.addSpacer(11);
+    widgetWeek(widget, tasks, today, weekday, names, text, colors);
+  }
+  widget.addSpacer(large ? 10 : 7);
+  divider();
+
+  if (!pending.length) {
+    widget.addSpacer();
+    text(widget, empty, Font.semiboldSystemFont(15), colors.primary);
+    widget.addSpacer(4);
+    text(widget, small ? tr('Open Momentum', '打开 Momentum') : tr('Tap + to add a task', '轻点 + 添加任务'), Font.systemFont(12), colors.secondary);
+    widget.addSpacer();
+    return widget;
+  }
+  if (small) {
+    widget.addSpacer();
+    text(widget, tr(pending.length + ' to do', pending.length + ' 项待办'), Font.mediumSystemFont(11), colors.secondary);
+    widget.addSpacer(3);
+    text(widget, pending[0].title || tr('Untitled', '无标题'), Font.semiboldSystemFont(14), colors.primary, 2);
+    return widget;
+  }
+
+  for (const task of pending.slice(0, limit)) {
+    widget.addSpacer(large ? 7 : 5);
+    widget.addSpacer();
+    const row = widget.addStack();
+    row.url = runURL({ action: 'item', id: task.id });
+    row.centerAlignContent();
+    const dot = row.addStack();
+    const size = large ? 15 : 13;
+    dot.size = new Size(size, size);
+    dot.cornerRadius = size / 2;
+    dot.borderWidth = 1.7;
+    dot.borderColor = new Color(COLOR_HEX[task.color] || COLOR_HEX.blue);
+    dot.addSpacer();
+    row.addSpacer(8);
+    text(row, task.title || tr('Untitled', '无标题'), Font.mediumSystemFont(large ? 15 : 14), colors.primary);
+    row.addSpacer();
+    const stats = checkStats(task.content);
+    if (stats.total || task.startDate !== task.endDate) {
+      row.addSpacer(6);
+      const caption = stats.total ? `${stats.done}/${stats.total}` : `${shortMD(task.startDate)}–${shortMD(task.endDate)}`;
+      text(row, caption, Font.mediumSystemFont(12), colors.secondary);
+    }
+  }
+  widget.addSpacer();
+  return widget;
+}
+
 async function showAuthFlow(cache) {
   const creds = getCreds();
   const sheet = new Alert();
-  sheet.title = creds.token ? `Account (${creds.email || 'Signed in'})` : 'Momentum Sync';
+  sheet.title = creds.token ? `${tr('Account', '账号')} (${creds.email || tr('Signed in', '已登录')})` : tr('Momentum Sync', 'Momentum 同步');
   sheet.message = creds.server;
 
   if (creds.token) {
-    sheet.addAction('Sync Now');
-    sheet.addDestructiveAction('Sign Out');
-    sheet.addCancelAction('Cancel');
+    sheet.addAction(tr('Sync Now', '立即同步'));
+    sheet.addDestructiveAction(tr('Sign Out', '退出登录'));
+    sheet.addCancelAction(tr('Cancel', '取消'));
     const idx = await sheet.presentSheet();
     if (idx === 0) {
       const r = await syncWithCloud(cache);
       const a = new Alert();
-      a.title = r.ok ? 'Synced' : 'Sync Failed';
+      a.title = r.ok ? tr('Synced', '同步完成') : tr('Sync Failed', '同步失败');
       if (!r.ok) a.message = r.reason;
-      a.addAction('OK');
+      a.addAction(tr('OK', '好'));
       await a.present();
     } else if (idx === 1) {
       clearCreds();
@@ -291,21 +433,21 @@ async function showAuthFlow(cache) {
     return;
   }
 
-  sheet.addAction('Sign In (Email & Password)');
-  sheet.addAction('Sign Up (Email & Password)');
-  sheet.addAction('Paste Token (from GitHub / CLI)');
-  sheet.addAction('Change Server URL');
-  sheet.addCancelAction('Cancel');
+  sheet.addAction(tr('Sign In (Email & Password)', '邮箱密码登录'));
+  sheet.addAction(tr('Sign Up (Email & Password)', '注册账号'));
+  sheet.addAction(tr('Paste Token (from GitHub / CLI)', '粘贴 Mac 或 CLI 令牌'));
+  sheet.addAction(tr('Change Server URL', '修改服务器地址'));
+  sheet.addCancelAction(tr('Cancel', '取消'));
   const choice = await sheet.presentSheet();
 
   if (choice === 0 || choice === 1) {
     const isReg = choice === 1;
     const form = new Alert();
-    form.title = isReg ? 'Create Account' : 'Sign In';
-    form.addTextField('Email', creds.email || '');
-    form.addSecureTextField('Password (6+ chars)');
-    form.addAction(isReg ? 'Sign Up' : 'Sign In');
-    form.addCancelAction('Cancel');
+    form.title = isReg ? tr('Create Account', '创建账号') : tr('Sign In', '登录');
+    form.addTextField(tr('Email', '邮箱'), creds.email || '');
+    form.addSecureTextField(tr('Password (6+ chars)', '密码（至少 6 位）'));
+    form.addAction(isReg ? tr('Sign Up', '注册') : tr('Sign In', '登录'));
+    form.addCancelAction(tr('Cancel', '取消'));
     const ok = await form.presentAlert();
     if (ok !== 0) return;
 
@@ -323,18 +465,18 @@ async function showAuthFlow(cache) {
       await syncWithCloud(cache);
     } catch (err) {
       const e = new Alert();
-      e.title = 'Auth Error';
+      e.title = tr('Auth Error', '登录失败');
       e.message = err.message;
-      e.addAction('OK');
+      e.addAction(tr('OK', '好'));
       await e.present();
     }
   } else if (choice === 2) {
     const form = new Alert();
-    form.title = 'Paste JWT Token';
-    form.message = 'Run `momentum auth token` in CLI or copy token after GitHub login.';
-    form.addTextField('Bearer token');
-    form.addAction('Save & Sync');
-    form.addCancelAction('Cancel');
+    form.title = tr('Paste JWT Token', '粘贴令牌');
+    form.message = tr('Copy your token from Momentum on Mac or run `momentum auth token`.', '从 Mac 版 Momentum 复制令牌，或运行 momentum auth token。');
+    form.addSecureTextField(tr('Bearer token', '令牌'));
+    form.addAction(tr('Save & Sync', '保存并同步'));
+    form.addCancelAction(tr('Cancel', '取消'));
     if ((await form.presentAlert()) === 0) {
       const tok = form.textFieldValue(0).trim();
       if (tok) {
@@ -345,19 +487,19 @@ async function showAuthFlow(cache) {
           await syncWithCloud(cache);
         } catch (err) {
           const e = new Alert();
-          e.title = 'Invalid Token';
+          e.title = tr('Invalid Token', '令牌无效');
           e.message = err.message;
-          e.addAction('OK');
+          e.addAction(tr('OK', '好'));
           await e.present();
         }
       }
     }
   } else if (choice === 3) {
     const form = new Alert();
-    form.title = 'Server URL';
+    form.title = tr('Server URL', '服务器地址');
     form.addTextField('https://momentum.loomaic.tech', creds.server);
-    form.addAction('Save');
-    form.addCancelAction('Cancel');
+    form.addAction(tr('Save', '保存'));
+    form.addCancelAction(tr('Cancel', '取消'));
     if ((await form.presentAlert()) === 0) {
       const nextUrl = form.textFieldValue(0).trim() || DEFAULT_SERVER;
       saveCreds({ server: nextUrl });
@@ -365,329 +507,570 @@ async function showAuthFlow(cache) {
   }
 }
 
-async function editItemFlow(cache, item) {
-  while (true) {
-    const stats = checkStats(item.content);
-    const alert = new Alert();
-    alert.title = item.title || 'Untitled';
-    alert.message =
-      (item.type === 'task' ? `${item.startDate} → ${item.endDate}` : 'Note') +
-      (stats.total ? `  ·  ${stats.done}/${stats.total}` : '') +
-      (item.content ? `\n\n${item.content}` : '');
-
-    if (item.type === 'task') {
-      alert.addAction(item.done ? 'Mark Incomplete' : 'Mark Complete');
-    }
-    alert.addAction('Check / Uncheck [ ] Items');
-    alert.addAction('Append Note or [ ] Todo');
-    alert.addAction('Edit Title & Dates');
-    alert.addAction('Edit Full Markdown');
-    alert.addDestructiveAction('Delete');
-    alert.addCancelAction('Close');
-
-    let idx = await alert.presentSheet();
-    if (idx === -1) return;
-
-    const offset = item.type === 'task' ? 0 : 1;
-    const action = idx + offset;
-
-    if (action === 0) {
-      item.done = !item.done;
-      item.updatedAt = Date.now();
-      saveCache(cache);
-      await syncWithCloud(cache);
-      return;
-    } else if (action === 1) {
-      // Interactive checklist toggle
-      const lines = (item.content || '').split('\n');
-      const todoIndices = [];
-      lines.forEach((l, i) => {
-        if (/^\s*(?:-\s*)?\[[ xX]\]/.test(l)) todoIndices.push(i);
-      });
-      if (todoIndices.length === 0) {
-        const info = new Alert();
-        info.title = 'No [ ] Checklist Items';
-        info.message = 'Use "Append Note or [ ] Todo" to add one.';
-        info.addAction('OK');
-        await info.present();
-        continue;
-      }
-      const list = new Alert();
-      list.title = 'Toggle Checklist Item';
-      for (const li of todoIndices) {
-        const checked = /^\s*(?:-\s*)?\[[xX]\]/.test(lines[li]);
-        const label = lines[li].replace(/^\s*(?:-\s*)?\[[ xX]\]\s?/, '');
-        list.addAction(`${checked ? '☑' : '☐'} ${label}`);
-      }
-      list.addCancelAction('Done');
-      const picked = await list.presentSheet();
-      if (picked >= 0) {
-        const li = todoIndices[picked];
-        const checked = /^\s*(?:-\s*)?\[[xX]\]/.test(lines[li]);
-        lines[li] = lines[li].replace(/\[[ xX]\]/, checked ? '[ ]' : '[x]');
-        item.content = lines.join('\n');
-        item.updatedAt = Date.now();
-        saveCache(cache);
-        await syncWithCloud(cache);
-      }
-    } else if (action === 2) {
-      const form = new Alert();
-      form.title = 'Append to Record';
-      form.addTextField('e.g. [ ] Follow up tomorrow or a quick note');
-      form.addAction('Append');
-      form.addAction('Append as [ ] Todo');
-      form.addCancelAction('Cancel');
-      const r = await form.presentAlert();
-      if (r === 0 || r === 1) {
-        let text = form.textFieldValue(0).trim();
-        if (text) {
-          if (r === 1 && !/^\[[ xX]\]/.test(text)) text = `[ ] ${text}`;
-          item.content = item.content ? `${item.content.trimEnd()}\n${text}` : text;
-          item.updatedAt = Date.now();
-          saveCache(cache);
-          await syncWithCloud(cache);
-        }
-      }
-    } else if (action === 3) {
-      const form = new Alert();
-      form.title = 'Edit Details';
-      form.addTextField('Title', item.title);
-      if (item.type === 'task') {
-        form.addTextField('Start (YYYY-MM-DD)', item.startDate);
-        form.addTextField('End (YYYY-MM-DD)', item.endDate);
-      }
-      form.addAction('Save');
-      form.addCancelAction('Cancel');
-      if ((await form.presentAlert()) === 0) {
-        item.title = form.textFieldValue(0).trim();
-        if (item.type === 'task') {
-          const s = form.textFieldValue(1).trim();
-          const e = form.textFieldValue(2).trim();
-          if (/^\d{4}-\d{2}-\d{2}$/.test(s)) item.startDate = s;
-          if (/^\d{4}-\d{2}-\d{2}$/.test(e)) item.endDate = e < item.startDate ? item.startDate : e;
-        }
-        item.updatedAt = Date.now();
-        saveCache(cache);
-        await syncWithCloud(cache);
-      }
-    } else if (action === 4) {
-      const form = new Alert();
-      form.title = 'Markdown Content';
-      form.addTextField('Content', item.content);
-      form.addAction('Save');
-      form.addCancelAction('Cancel');
-      if ((await form.presentAlert()) === 0) {
-        item.content = form.textFieldValue(0);
-        item.updatedAt = Date.now();
-        saveCache(cache);
-        await syncWithCloud(cache);
-      }
-    } else if (action === 5) {
-      const ts = Date.now();
-      item.deletedAt = ts;
-      item.updatedAt = ts;
-      saveCache(cache);
-      await syncWithCloud(cache);
-      return;
-    }
-  }
+function calendarHTML(initial) {
+  return `<!doctype html><html lang="${initial.zh ? 'zh-CN' : 'en'}">
+<head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; base-uri 'none'; form-action 'none'">
+<title>Momentum</title>
+<style>
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+:root{color-scheme:light dark;--bg:#f4f5f8;--paper:#fff;--ink:#181a20;--muted:#727783;--line:#e5e8ee;--blue:#2171ef;--tint:#e9f1ff;--today:#f1f6ff;--track:#e5e6eb;--segment:white;--dim:#adb1bb;--head:#fafbfc;--shade:0 2px 5px #17294705}
+@media(prefers-color-scheme:dark){:root{--bg:#101114;--paper:#1d1e23;--ink:#f7f8fa;--muted:#a0a4ae;--line:#313238;--blue:#68a5ff;--tint:#203252;--today:#1e293c;--track:#292a2e;--segment:#484950;--dim:#70747c;--head:#23252b;--shade:none}}
+body{margin:0;font:15px/1.4 -apple-system,BlinkMacSystemFont,"Helvetica Neue",sans-serif;background:var(--bg);color:var(--ink);-webkit-user-select:none;user-select:none;font-variant-numeric:tabular-nums}
+button,input,textarea{font:inherit;color:inherit;letter-spacing:inherit}
+button{border:0;cursor:pointer;background:transparent;padding:0;touch-action:manipulation;display:inline-flex;align-items:center;justify-content:center;gap:5px;transition:opacity .14s}
+button:active{opacity:.58}button:disabled{opacity:.42}
+svg{width:21px;height:21px;flex-shrink:0}
+h1,h2,p{margin:0}
+main{max-width:790px;margin:auto;padding:calc(12px + env(safe-area-inset-top)) 16px calc(26px + env(safe-area-inset-bottom))}
+.top,.row,.controls,.agenda,.toolbar,.section,.pager,.checkline{display:flex;align-items:center}
+.top{gap:10px;margin-bottom:17px}
+.wordmark{display:flex;align-items:center;font-size:21px;font-weight:720;letter-spacing:-.85px;gap:8px;flex:1}
+.wordmark svg{width:29px;height:29px}
+.widget,.account,.new,.caption{color:var(--blue);font-weight:550}
+.widget{font-size:13px;min-height:34px;background:var(--tint);border-radius:18px;padding:0 12px}
+.widget svg{width:16px;height:16px}
+.account{border-radius:50%;width:35px;height:35px;border:1px solid var(--line);background:var(--paper);color:var(--muted)}
+.account.on{color:var(--blue)}
+.tabs{display:flex;gap:2px;border-radius:11px;background:var(--track);padding:3px}
+.tabs button{flex:1;font-size:14px;font-weight:520;min-height:30px;border-radius:8px}
+.tabs .active{background:var(--segment);font-weight:650;box-shadow:0 1px 3px #0002,0 0 1px #0001}
+.pager{justify-content:space-between;margin:14px 0 10px;min-height:38px;gap:4px}
+h1{font-size:23px;letter-spacing:-.7px;font-weight:690;line-height:1.2}
+.controls{gap:1px;color:var(--blue)}
+.controls button{min-width:32px;min-height:38px;font-weight:550}
+.controls svg{width:18px}
+.controls button:nth-child(2){padding:0 6px}
+.panel{border-radius:16px;background:var(--paper);box-shadow:var(--shade);border:1px solid var(--line);overflow:hidden}
+.labels,.columns,.lanes{display:grid;grid-template-columns:repeat(7,minmax(0,1fr))}
+.labels{background:var(--head)}
+.date{flex-direction:column;font-size:12px;font-weight:540;gap:4px;padding:9px 0 8px;color:var(--muted)}
+.date b,.mday b{font-size:16px;font-weight:580;color:var(--ink);height:28px;width:28px;border-radius:50%;display:grid;place-items:center}
+.today,.date.today b,.mday.today b{color:var(--blue)}
+.date.chosen b,.mday.chosen b{background:#2973f0;color:#fff}
+.date.chosen,.mday.chosen{color:var(--blue)}
+.date small{display:block;width:5px;height:5px;border-radius:50%;background:var(--dim)}
+.date small.off{visibility:hidden}
+.date.chosen small{background:var(--blue)}
+.grid{position:relative;border-top:1px solid var(--line);min-height:172px}
+.columns{position:absolute;inset:0}
+.cell{min-width:0;align-items:flex-start}
+.cell+.cell{border-left:1px solid var(--line)}
+.cell.chosen{background:var(--today)}
+.lanes{position:relative;pointer-events:none;padding:10px 0;gap:6px 0;grid-auto-rows:27px}
+.bar{justify-content:flex-start;position:relative;pointer-events:auto;margin:0 2px;text-align:left;color:var(--ink);font-size:12px;border-radius:6px;font-weight:560;padding:0 5px 0 7px;min-width:0;overflow:hidden;isolation:isolate}
+.bar:before{position:absolute;content:"";inset:0;background:var(--tone);opacity:.16;z-index:-1}
+.bar:after{position:absolute;content:"";inset:0 auto 0 0;width:3px;background:var(--tone)}
+.bar span,.cut{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block}
+.bar.selected{background:var(--tone);color:white;box-shadow:0 2px 4px #1955ac20}
+.bar.left{margin-left:0;border-top-left-radius:0;border-bottom-left-radius:0}
+.bar.left:after{display:none}
+.bar.right{margin-right:0;border-top-right-radius:0;border-bottom-right-radius:0}
+.finished{text-decoration:line-through;opacity:.49}
+.month .date{padding:8px 0}
+.month .grid{min-height:68px}
+.month .lanes{padding:29px 0 4px;grid-auto-rows:16px;gap:2px 0}
+.month .bar{font-size:10px;margin:0 1px;padding:0 3px 0 5px;border-radius:4px}
+.month .bar:after{width:2px}
+.mday{padding:2px 0 0;position:relative}
+.mday b{font-size:13px;width:24px;height:24px}
+.mday.outside b{color:var(--dim)}.mday i{font-size:10px;color:var(--muted);position:absolute;bottom:2px;right:3px;font-style:normal}
+.mday.hasMore{padding-bottom:14px}
+.section{margin:21px 0 11px;gap:8px}
+h2{font-size:18px;letter-spacing:-.35px;font-weight:660}
+.count{font-size:13px;color:var(--muted);font-weight:540}
+.new{font-size:14px;min-height:34px;background:#2973f0;color:white;border-radius:20px;padding:0 13px;margin-left:auto}
+.new svg{width:16px}.row{min-height:67px;padding:0 13px 0 0}
+.row+.row{border-top:1px solid var(--line)}
+.toggle{width:48px;flex-shrink:0;min-height:52px;color:var(--tone)}
+.toggle i,.checkline i{width:20px;height:20px;border-radius:50%;border:1.8px solid var(--tone);display:grid;place-items:center}
+.toggle i.done,.checkline i.done{background:var(--tone);color:white}
+.toggle svg,.checkline svg{width:13px;height:13px}
+.detail{flex:1;text-align:left;min-width:0;gap:8px;padding:12px 0}
+.title{flex:1;min-width:0;font-size:16px;font-weight:570;letter-spacing:-.22px}
+.title small{display:flex;align-items:center;gap:5px;color:var(--muted);font-size:12px;margin-top:4px;font-weight:420;letter-spacing:0}
+.title small svg{width:14px;height:14px}
+.detail>svg,.arrow{width:15px;color:var(--dim)}
+.ratio{display:flex;gap:6px;align-items:center;color:var(--muted);font-size:12px}
+.ratio svg{width:18px;height:18px;transform:rotate(-90deg)}
+.empty{padding:26px 14px;text-align:center;color:var(--muted);font-size:13px}
+.empty svg{display:block;margin:0 auto 9px;color:var(--blue);width:29px;height:29px}
+.empty strong{display:block;font-size:16px;color:var(--ink);margin-bottom:5px;font-weight:580}
+.more{display:flex;width:100%;margin:12px 0;min-height:36px;color:var(--muted);font-size:13px}
+.more svg{width:15px}
+.search{display:flex;gap:8px;align-items:center;padding:0 10px 0 14px;background:var(--track);color:var(--muted);border-radius:12px;margin-bottom:12px}
+.search input{font-size:16px;color:var(--ink);padding:10px 0}
+dialog{width:min(100%,560px);max-width:100%;margin:auto auto 0;padding:0 18px calc(20px + env(safe-area-inset-bottom));border:none;background:var(--bg);color:var(--ink);border-radius:22px 22px 0 0;max-height:94dvh;overflow:auto;overscroll-behavior:contain}
+dialog::backdrop{background:#10192c55;backdrop-filter:blur(3px)}
+body:has(dialog[open]){overflow:hidden}
+.toolbar{position:sticky;top:0;z-index:5;justify-content:space-between;min-height:60px;background:var(--bg);gap:6px}
+.toolbar button{color:var(--blue);min-height:42px;font-size:16px}
+.toolbar button:last-child{font-weight:630}
+.toolbar strong{flex:1;text-align:center;font-size:16px}
+input,textarea{min-width:0;background:none;outline:0;border:none;padding:0;width:100%;-webkit-user-select:text;user-select:text}
+.box{padding:14px;background:var(--paper);border:1px solid var(--line);border-radius:15px;margin-bottom:12px}
+#name{font-size:20px;letter-spacing:-.45px;font-weight:620}
+.range{display:flex;gap:12px;margin:14px 0 0}
+.range label{flex:1;color:var(--muted);font-size:12px;min-width:0}
+.range input{font-size:14px;display:block;color:var(--blue);margin-top:4px;text-align:left;min-height:30px}
+.swatches{display:flex;gap:0;justify-content:space-between;margin:8px 0 -5px}
+.swatch{width:40px;min-height:36px}
+.swatch span{width:21px;height:21px;border-radius:50%;background:var(--tone)}
+.swatch.active span{outline:2px solid var(--tone);outline-offset:3px}
+textarea{display:block;font-size:16px;line-height:1.5;min-height:120px;resize:vertical}
+.tools{border-top:1px solid var(--line);display:flex;justify-content:space-between;margin-top:10px}
+.tools button,.checkline,.remove,.flag{min-height:42px;text-align:left;color:var(--blue);font-size:14px}
+.checkline{gap:10px;justify-content:flex-start;color:var(--ink);overflow-wrap:anywhere;width:100%}
+.checkline i{flex-shrink:0;--tone:var(--blue);border-radius:6px}
+.remove{color:#e14d47}.end{display:flex;justify-content:space-between}
+.choices{display:flex;gap:9px;align-items:stretch;margin:14px 0 20px}
+.choices button{flex:1;flex-direction:column;text-align:center;font-size:13px;padding:12px 3px;border-radius:14px;color:var(--blue);background:var(--paper);border:1px solid var(--line);gap:8px}
+.choices svg{width:48px;height:40px}
+.guide{font-size:15px;line-height:1.6;margin:10px 0 20px;padding-left:24px}
+.guide li{padding-left:3px;margin-bottom:10px}
+.guide li::marker{font-weight:600;color:var(--blue)}
+#notice{position:fixed;z-index:15;bottom:32px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--paper);padding:10px 16px;border-radius:12px;max-width:90%;width:max-content}
+#notice:empty{display:none}
+@media(min-width:600px){main{padding:24px}.grid{min-height:215px}.month .grid{min-height:86px}.month .bar{font-size:12px}.month .lanes{grid-auto-rows:21px}.bar{font-size:14px}dialog{margin:auto;border-radius:22px}}
+@media(max-width:365px){main{padding-left:10px;padding-right:10px}h1{font-size:20px}.wordmark{font-size:19px}.controls button{min-width:27px}.bar{padding-left:5px;font-size:11px}.new{padding:0 10px}.section{gap:5px}}
+</style></head>
+<body><main id="app"></main><dialog id="sheet"></dialog><div id="notice" role="status"></div>
+<script>(${calendarApp.toString()})(${pageJSON(initial)});</script></body></html>`;
 }
 
-async function addNewItemFlow(cache, defaultType) {
-  const form = new Alert();
-  form.title = defaultType === 'note' ? 'New Note' : 'New Task';
-  form.addTextField('Title');
-  if (defaultType === 'task') {
-    const t = todayStr();
-    form.addTextField('Start (YYYY-MM-DD)', t);
-    form.addTextField('End (YYYY-MM-DD)', t);
-    form.addTextField('First note / [ ] checklist (optional)');
-  } else {
-    form.addTextField('Note content');
-  }
-  form.addAction('Create');
-  form.addCancelAction('Cancel');
-  if ((await form.presentAlert()) !== 0) return;
-
-  const title = form.textFieldValue(0).trim();
-  if (!title) return;
-
-  const t = todayStr();
-  let startDate = t;
-  let endDate = t;
-  let content = '';
-  if (defaultType === 'task') {
-    const s = form.textFieldValue(1).trim();
-    const e = form.textFieldValue(2).trim();
-    if (/^\d{4}-\d{2}-\d{2}$/.test(s)) startDate = s;
-    if (/^\d{4}-\d{2}-\d{2}$/.test(e)) endDate = e < startDate ? startDate : e;
-    content = form.textFieldValue(3);
-  } else {
-    content = form.textFieldValue(1);
-  }
-
-  const minSort = activeItems(cache).reduce((m, i) => Math.min(m, i.sortOrder ?? 1000), 1000);
-  const newItem = {
-    id: uuid(),
-    type: defaultType,
-    title,
-    color: COLOR_KEYS[cache.items.length % COLOR_KEYS.length],
-    done: false,
-    startDate,
-    endDate,
-    content,
-    sortOrder: minSort - 100,
-    updatedAt: Date.now(),
-    deletedAt: null
+// Runs in the isolated local WebView. Text from tasks is never inserted as HTML.
+function calendarApp(state) {
+  const { today, colors, zh, route } = state;
+  const t = (en, cn) => zh ? cn : en;
+  const byId = id => document.getElementById(id);
+  const main = byId('app');
+  const sheet = byId('sheet');
+  const escape = text => String(text ?? '').replace(/[&<>"']/g, c => ({
+    '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
+  })[c]);
+  const paths = {
+    prev:'M15 5l-7 7 7 7', next:'M9 5l7 7-7 7',
+    plus:'M12 4v16M4 12h16', check:'M4 12l5 5L20 6',
+    calendar:'M7 3v4m10-4v4M3 10h18M5 5h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V7q0-2 2-2M8 14h2m4 0h2M8 17h2',
+    note:'M6 3h12a2 2 0 0 1 2 2v10l-6 6H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2M20 15h-6v6M8 8h8m-8 4h5',
+    widget:'M3 5q0-2 2-2h14q2 0 2 2v3q0 2-2 2H5q-2 0-2-2ZM3 15q0-2 2-2h3q2 0 2 2v4q0 2-2 2H5q-2 0-2-2ZM14 14h6v6h-6Z',
+    person:'M16 8a4 4 0 1 1-8 0 4 4 0 0 1 8 0ZM4 21a8 7 0 0 1 16 0',
+    trash:'M3 6h18M9 6V3h6v3M6 6l1 15h10l1-15M10 10v7m4-7v7',
+    list:'M3 6l2 2 4-5M12 6h9M3 12l2 2 4-5M12 12h9M3 18l2 2 4-5M12 18h9',
+    search:'M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0Zm-2 5 6 6',
+    close:'M6 6l12 12M6 18 18 6'
   };
-  cache.items.unshift(newItem);
-  saveCache(cache);
-  await syncWithCloud(cache);
+  const icon = key => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${paths[key]}"/></svg>`;
+  const mark = '<svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#2973f0"/><path d="M7 10h12M7 16h8M7 22h6M17 20l3 3 6-8" stroke="white" stroke-width="2.65" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>';
+  const labels = { day:t('Day','日'), week:t('Week','周'), month:t('Month','月'), notes:t('Notes','笔记') };
+  const days = t('Mon Tue Wed Thu Fri Sat Sun'.split(' '), [...'一二三四五六日'].map(day => '周' + day));
+  const parse = date => new Date(date + 'T12:00:00');
+  const stamp = d => [d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-');
+  const plus = (date, n) => { const d = parse(date); d.setDate(d.getDate() + n); return stamp(d); };
+  const dow = date => (parse(date).getDay()+6)%7;
+  const monday = date => plus(date,-dow(date));
+  const md = date => `${+date.slice(5,7)}/${+date.slice(8)}`;
+  const monthName = date => zh ? `${+date.slice(5,7)}月` : parse(date).toLocaleString('en-US',{month:'long'});
+  const dayName = date => zh ? `${monthName(date)}${+date.slice(8)}日` : `${monthName(date)} ${+date.slice(8)}`;
+  const span = task => task.startDate === task.endDate ? md(task.startDate) : md(task.startDate)+' – '+md(task.endDate);
+  const taskOn = (item, date) => item.type === 'task' && item.startDate <= date && date <= item.endDate;
+  const tone = item => Object.prototype.hasOwnProperty.call(colors,item.color) ? colors[item.color] : colors.blue;
+  const get = id => state.items.find(item => item.id === id);
+  const title = item => escape(item.title || t('Untitled','无标题'));
+  const checklist = text => String(text || '').split('\n').flatMap((line,index) => {
+    const match = line.match(/^\s*(?:-\s*)?\[([ xX])\]\s*(.*)/);
+    return match ? [{index,done:match[1]!==' ',label:match[2]}] : [];
+  });
+  let mode = 'week', date = today, all = false, query = '', lastCell = null;
+  let pending = null, waiter = null, busy = false, timer;
+  function notice(text) {
+    byId('notice').textContent = text;
+    clearTimeout(timer);
+    timer = setTimeout(() => byId('notice').textContent = '',3500);
+  }
+  window.nextAction = callback => {
+    if (!pending) { waiter = callback; return; }
+    const action = pending;
+    pending = null;
+    callback(action);
+  };
+  function send(action) {
+    if (busy) return;
+    busy = true;
+    if (waiter) {
+      const respond = waiter;
+      waiter = null;
+      respond(action);
+    } else pending = action;
+  }
+  window.receive = reply => {
+    busy = false;
+    if (reply.error) {
+      if (sheet.open) byId('formError').textContent = reply.error;
+      else notice(reply.error);
+      return;
+    }
+    if (reply.type === 'preview') return;
+    state.items = reply.items;
+    state.signedIn = reply.signedIn;
+    if (sheet.open) sheet.close();
+    draw();
+  };
+
+  function grid(first, month) {
+    const week = Array.from({length:7}, (_,i)=>plus(first,i));
+    const lanes = [];
+    const hidden = Array(7).fill(0);
+    let bars = '';
+    for (const item of state.items) {
+      if (item.type !== 'task' || item.endDate < first || item.startDate > week[6]) continue;
+      const start = week.findIndex(d => d >= item.startDate);
+      let end = 6;
+      while (end > start && week[end] > item.endDate) end--;
+      const mask = (2 ** (end-start+1)-1) << start;
+      let lane = lanes.findIndex(used => !(used & mask));
+      if (lane < 0) lane = lanes.length;
+      if (month && lane >= 2) {
+        for (let i=start; i<=end; i++) hidden[i]++;
+        continue;
+      }
+      lanes[lane] = (lanes[lane] || 0) | mask;
+      const edge = (item.startDate < first ? ' left' : '') + (item.endDate > week[6] ? ' right' : '');
+      const style = `grid-column:${start+1}/${end+2};grid-row:${lane+1};--tone:${tone(item)}`;
+      bars += `<button class="bar${edge}${item.done?' finished':taskOn(item,date)?' selected':''}" data-edit="${escape(item.id)}" style="${style}" aria-label="${title(item)}, ${span(item)}"><span>${title(item)}</span></button>`;
+    }
+    const columns = week.map((d,i) => {
+      const current = d===date?' chosen':'';
+      const outside = month && d.slice(0,7)!==date.slice(0,7)?' outside':'';
+      const cls = (d===today?' today':'')+outside+current;
+      return `<button data-cell="${d}" aria-label="${dayName(d)}" class="cell${month?' mday':''}${cls}">
+        ${month?`<b>${+d.slice(8)}</b>${hidden[i]?`<i>+${hidden[i]}</i>`:''}`:''}</button>`;
+    }).join('');
+    return `<div class="grid" style="${hidden.some(Boolean)?'min-height:85px':''}"><div class="columns">${columns}</div><div class="lanes">${bars}</div></div>`;
+  }
+
+  function calendar() {
+    let start = monday(date);
+    const month = mode === 'month';
+    const head = days.map((label,i) => {
+      if (month) return `<span class="date" style="display:flex;align-items:center">${label}</span>`;
+      const d = plus(start,i);
+      const dot = mode==='day'?`<small class="${state.items.some(item=>taskOn(item,d))?'':'off'}"></small>`:'';
+      return `<button class="date${d===today?' today':''}${d===date?' chosen':''}" data-day="${d}" aria-pressed="${d===date}">${label}<b>${+d.slice(8)}</b>${dot}</button>`;
+    }).join('');
+    let rows = '';
+    if (month) {
+      const first = date.slice(0,8)+'01';
+      start = monday(first);
+      const end = parse(first);
+      end.setMonth(end.getMonth()+1);
+      for (let day=start; day<stamp(end); day=plus(day,7)) rows += grid(day,true);
+    } else if (mode==='week') rows = grid(start,false);
+    return `<section class="panel ${mode}"><div class="labels">${head}</div>${rows}</section>`;
+  }
+
+  function itemRow(item) {
+    const note = item.type === 'note';
+    const items = checklist(item.content);
+    const count = items.filter(i => i.done).length;
+    const first = (item.content || '').split('\n').find(l=>l.trim()&&!/^\s*(?:-\s*)?\[[ xX]\]/.test(l));
+    const subtitle = note ? (first || md(item.startDate)) : span(item);
+    const ratio = items.length ? `<span class="ratio"><svg viewBox="0 0 20 20" fill="none" stroke-width="2.5"><circle cx="10" cy="10" r="8" stroke="var(--line)"/><circle cx="10" cy="10" r="8" stroke="var(--tone)" pathLength="100" stroke-dasharray="${100*count/items.length} 100"/></svg>${count}/${items.length}</span>` : '';
+    return `<div class="row" style="--tone:${tone(item)}">
+      ${note?`<span class="toggle" style="display:grid;place-items:center">${icon('note')}</span>`:
+        `<button class="toggle" data-toggle="${escape(item.id)}" aria-pressed="${!!item.done}" aria-label="${t('Complete','完成')} ${title(item)}"><i class="${item.done?'done':''}">${item.done?icon('check'):''}</i></button>`}
+      <button class="detail" data-edit="${escape(item.id)}">
+        <span class="title"><span class="cut${item.done?' finished':''}">${title(item)}</span>
+        <small>${note?'':icon('calendar')}<span class="cut">${escape(subtitle)}</span></small></span>
+        ${ratio}${icon('next')}
+      </button></div>`;
+  }
+
+  function agenda() {
+    const notes = mode==='notes';
+    const items = state.items.filter(item => (notes ? item.type==='note' : all ? item.type==='task' : taskOn(item,date)) &&
+      (!query || (item.title+' '+item.content).toLowerCase().includes(query.toLowerCase())));
+    items.sort((a,b)=>Number(a.done)-Number(b.done));
+    const heading = notes ? labels.notes : all ? t('All tasks','全部任务') : date===today ? t('Today','今日任务') : `${md(date)} · ${days[dow(date)]}`;
+    const count = notes ? items.length : `${items.filter(i=>i.done).length}/${items.length}`;
+    const empty = query ? t('No matches','没有匹配的记录') : notes ? t('No notes yet','还没有笔记') : all ? t('No tasks yet','还没有任务') : t('Nothing scheduled','这天暂无安排');
+    const hint = notes ? t('Tap New note to start writing.','轻点「新建笔记」开始记录') :
+      mode==='week' && !all ? t('Double-tap an empty column to add a task.','双点日历空白处，给那天添加任务') : t('Tap New task to add one.','轻点「新建任务」添加安排');
+    byId('agenda').innerHTML = `<div class="section"><h2>${heading}</h2><span class="count">${count}</span>
+      <button class="new" data-action="new">${icon('plus')}${notes?t('New note','新建笔记'):t('New task','新建任务')}</button></div>
+      <div class="panel">${items.length ? items.map(itemRow).join('') :
+        `<div class="empty">${icon(query?'search':notes?'note':'calendar')}<strong>${empty}</strong>${query?'':hint}</div>`}</div>
+      ${notes?'':`<button class="more" data-action="all">${icon(all?'calendar':'list')}${all?t('Back to calendar','返回日历'):t('All tasks','全部任务')}${icon('next')}</button>`}`;
+  }
+
+  function draw() {
+    const first = monday(date);
+    const label = mode==='week' ? `${md(first)} – ${md(plus(first,6))}` :
+      mode==='month' ? (zh?`${date.slice(0,4)}年${monthName(date)}`:`${monthName(date)} ${date.slice(0,4)}`) : dayName(date);
+    main.innerHTML = `<header class="top"><div class="wordmark">${mark}Momentum</div>
+      <button class="widget" data-action="widgets">${icon('widget')}${t('Widgets','小组件')}</button>
+      <button class="account${state.signedIn?' on':''}" data-action="account" aria-label="${state.signedIn?t('Account','账号'):t('Sign in','登录')}">${icon('person')}</button></header>
+      <nav class="tabs">${Object.keys(labels).map(key=>`<button data-mode="${key}" aria-pressed="${!all&&mode===key}" class="${!all&&mode===key?'active':''}">${labels[key]}</button>`).join('')}</nav>
+      ${mode==='notes'||all?`<label class="search" style="margin-top:17px">${icon('search')}<input id="search" type="search" value="${escape(query)}" placeholder="${t('Search','搜索')}"></label>`:
+        `<div class="pager"><h1>${label}</h1><div class="controls"><button data-delta="-1" aria-label="${t('Previous','上一个')}">${icon('prev')}</button><button data-action="today">${t('Today','今天')}</button><button data-delta="1" aria-label="${t('Next','下一个')}">${icon('next')}</button></div></div>${calendar()}`}
+      <section id="agenda"></section>`;
+    agenda();
+  }
+  function showSheet(body) {
+    sheet.innerHTML = `${body}<p id="formError" role="alert" style="color:#e14d47"></p>`;
+    sheet.showModal();
+    sheet.scrollTop = 0;
+  }
+
+  function widgetPicker() {
+    const sizes = ['small','medium','large'];
+    const examples = sizes.map((size,i) => {
+      const w = [26,46,40][i], h = [26,24,38][i], x=(50-w)/2, y=(40-h)/2;
+      const lines = Array.from({length:[1,2,3][i]},(_,line)=>`<rect x="${x+5}" y="${y+11+line*6}" width="${w-10-line*3}" height="3" rx="1.5" fill="currentColor" opacity="${1-line*.3}"/>`).join('');
+      return `<button data-preview="${size}"><svg viewBox="0 0 50 40"><rect x="${x}" y="${y}" width="${w}" height="${h}" rx="6" fill="currentColor" opacity=".13"/><circle cx="${x+7}" cy="${y+6}" r="2" fill="currentColor"/>${lines}</svg>${t(['Small','Medium','Large'],['小号','中号','大号'])[i]}</button>`;
+    }).join('');
+    showSheet(`<div class="toolbar"><h2>${t('Widget previews','小组件预览')}</h2><button data-action="close">${t('Done','完成')}</button></div>
+      <div class="choices">${examples}</div>
+      <h2>${t('Add to Home Screen','添加到主屏幕')}</h2>
+      <ol class="guide"><li>${t('Touch and hold an empty area on your Home Screen. Tap Edit, then Add Widget.','长按主屏幕空白处，轻点「编辑」→「添加小组件」。')}</li>
+      <li>${t('Search for Scriptable, choose a size and tap Add Widget.','搜索 Scriptable，选择尺寸并添加。')}</li>
+      <li>${t('Touch and hold the widget, tap Edit Widget, then choose Momentum under Script.','长按小组件，轻点「编辑小组件」，在 Script 中选取 Momentum。')}</li></ol>`);
+  }
+
+  let draft;
+  function showEditor(item) {
+    const note = item ? item.type==='note' : mode==='notes';
+    const start = all || note ? today : date;
+    draft = item ? {...item} : { type:note?'note':'task', title:'', content:'', done:false,
+      startDate:start, endDate:start, color:'blue' };
+    const caption = note ? (item?t('Edit note','编辑笔记'):t('New note','新建笔记')) :
+      (item?t('Edit task','编辑任务'):t('New task','新建任务'));
+    const names = t(['Blue','Orange','Green','Purple','Pink','Teal'],['蓝色','橙色','绿色','紫色','粉色','青色']);
+    const swatches = Object.keys(colors).map((key,i)=>
+      `<button class="swatch${draft.color===key?' active':''}" data-color="${key}" style="--tone:${colors[key]}" aria-label="${names[i]}"><span></span></button>`).join('');
+    showSheet(`<div class="toolbar"><button data-action="close">${t('Cancel','取消')}</button><strong>${caption}</strong><button data-action="save">${t('Save','保存')}</button></div>
+      <div class="box">
+        <input id="name" aria-label="${t('Title','标题')}" placeholder="${t('Title','标题')}" value="${escape(draft.title)}" enterkeyhint="next">
+        ${note?'':`<div class="range"><label>${t('Starts','开始')}<input id="start" type="date" value="${escape(draft.startDate)}"></label>
+         <label>${t('Ends','结束')}<input id="end" type="date" value="${escape(draft.endDate)}"></label></div>`}
+        <div class="swatches">${swatches}</div></div>
+      <div class="box"><textarea id="content" placeholder="${t('Write a note or a [ ] checklist…','写下记录，或输入 [ ] 添加清单…')}" aria-label="Markdown"></textarea>
+      <div class="tools"><button data-action="todo">${icon('list')}${t('Checklist','清单项')}</button>
+      <button data-action="append">${icon('plus')}${t('Append','追加记录')}</button></div>
+      <div id="checks"></div></div>
+      <div class="end">${item?`<button class="remove" data-action="delete">${icon('trash')}${t('Delete','删除')}</button>`:'<span></span>'}
+      ${note?'':`<button class="flag" data-action="flag">${draft.done?t('Reopen','标为未完成'):t('Mark complete','标为完成')}</button>`}</div>`);
+    byId('content').value = draft.content || '';
+    refreshChecks();
+    if (!item) byId('name').focus();
+  }
+
+  function refreshChecks() {
+    byId('checks').innerHTML = checklist(byId('content').value).map(c=>
+      `<button class="checkline" data-check="${c.index}" aria-pressed="${c.done}"><i class="${c.done?'done':''}">${c.done?icon('check'):''}</i><span class="${c.done?'finished':''}">${escape(c.label)}</span></button>`).join('');
+  }
+
+  function save() {
+    draft.title = byId('name').value.trim();
+    if (!draft.title) { byId('name').focus(); byId('formError').textContent = t('Enter a title.','请输入标题。'); return; }
+    if (draft.type==='task') {
+      draft.startDate = byId('start').value;
+      draft.endDate = byId('end').value;
+      if (!draft.startDate || !draft.endDate || draft.endDate < draft.startDate) {
+        byId('formError').textContent = t('Check the dates.','请检查起止日期。');
+        return;
+      }
+      if (!taskOn(draft,date)) date = draft.startDate;
+    }
+    draft.content = byId('content').value;
+    query = '';
+    send({type:'save',item:draft});
+  }
+
+  function step(delta) {
+    if (mode==='month') {
+      const current = parse(date);
+      const last = new Date(current.getFullYear(), current.getMonth()+delta+1, 0, 12);
+      last.setDate(Math.min(current.getDate(),last.getDate()));
+      date = stamp(last);
+    } else date = plus(date, delta * (mode==='week'?7:1));
+  }
+
+  document.addEventListener('input', event => {
+    const key = event.target.id;
+    if (key==='search') { query = event.target.value; agenda(); }
+    if (key==='content') refreshChecks();
+    if ((key==='start'||key==='end') && byId('start').value > byId('end').value) {
+      byId(key==='start'?'end':'start').value = event.target.value;
+    }
+  });
+  document.addEventListener('click', event => {
+    const button = event.target.closest('button');
+    if (!button || busy) return;
+    const d = button.dataset;
+    const prev = lastCell;
+    lastCell = null;
+    if (d.mode) { mode = d.mode; all = false; query = ''; }
+    else if (d.day) date = d.day;
+    else if (d.cell) {
+      const time = Date.now();
+      date = d.cell;
+      if (prev && prev.day===date && time-prev.time < 400 &&
+          Math.hypot(event.clientX-prev.x,event.clientY-prev.y)<18) {
+        showEditor();
+        return;
+      }
+      lastCell = {day:date,time,x:event.clientX,y:event.clientY};
+    } else if (d.delta) step(Number(d.delta));
+    else if (d.edit) { showEditor(get(d.edit)); return; }
+    else if (d.toggle) { send({type:'toggle',id:d.toggle}); return; }
+    else if (d.preview) { send({type:'preview',family:d.preview}); return; }
+    else if (d.color) {
+      draft.color = d.color;
+      sheet.querySelectorAll('.swatch').forEach(b=>b.classList.toggle('active',b===button));
+      return;
+    } else if (d.check !== undefined) {
+      const field = byId('content');
+      const lines = field.value.split('\n');
+      lines[d.check] = lines[d.check].replace(/\[([ xX])\]/,(_,v)=>v===' '?'[x]':'[ ]');
+      field.value = lines.join('\n');
+      refreshChecks();
+      return;
+    } else switch (d.action) {
+      case 'today': date = today; break;
+      case 'all': all = !all; query = ''; break;
+      case 'new': showEditor(); return;
+      case 'account': send({type:'account'}); return;
+      case 'widgets': widgetPicker(); return;
+      case 'close': sheet.close(); return;
+      case 'todo':
+      case 'append': {
+        const field = byId('content');
+        if (field.value && !field.value.endsWith('\n')) field.value += '\n';
+        if (d.action==='todo') field.value += '[ ] ';
+        field.focus();
+        field.setSelectionRange(field.value.length, field.value.length);
+        field.scrollTop = field.scrollHeight;
+        refreshChecks();
+        return;
+      }
+      case 'flag':
+        draft.done = !draft.done;
+        button.textContent = draft.done ? t('Reopen','标为未完成') : t('Mark complete','标为完成');
+        return;
+      case 'save': save(); return;
+      case 'delete':
+        button.dataset.action = 'confirm';
+        button.textContent = t('Confirm deletion','确认删除');
+        return;
+      case 'confirm': send({type:'delete',id:draft.id}); return;
+      default: return;
+    }
+    draw();
+    if (d.mode || d.action==='all') window.scrollTo(0,0);
+  });
+  draw();
+  if (route.action === 'new') showEditor();
+  if (route.action === 'item' && get(route.id)) showEditor(get(route.id));
+  if (route.action === 'widgets') widgetPicker();
+}
+
+// Only task data crosses into the local page. Tokens and native account dialogs stay in Scriptable.
+function pageJSON(value) {
+  return JSON.stringify(value).replace(/</g, '\\u003c').replace(/\u2028/g, '\\u2028').replace(/\u2029/g, '\\u2029');
+}
+
+function pageState(cache) {
+  return { items: activeItems(cache), today: todayStr(), signedIn: !!getCreds().token };
+}
+
+function applyChange(cache, action) {
+  const data = action.item || {};
+  const now = Math.max(Date.now(), cache.lastSyncedAt + 1);
+  const id = action.type === 'save' ? data.id : action.id;
+  let item = id && cache.items.find(i => i.id === id && !i.deletedAt);
+  if (id && !item) throw new Error(tr('This item is no longer available.', '这条记录已不存在。'));
+  if (action.type === 'save') {
+    const title = String(data.title || '').trim();
+    if (!title) throw new Error(tr('Enter a title.', '请输入标题。'));
+    const type = item ? item.type : data.type === 'note' ? 'note' : 'task';
+    const startDate = data.startDate || todayStr();
+    const endDate = data.endDate || startDate;
+    const valid = date => /^\d{4}-\d{2}-\d{2}$/.test(date) && addDays(date, 0) === date;
+    if (!valid(startDate) || !valid(endDate) || endDate < startDate) {
+      throw new Error(tr('Check the date range.', '请检查起止日期。'));
+    }
+    if (!item) {
+      const sortOrder = activeItems(cache).reduce((min, i) => Math.min(min, i.sortOrder ?? 1000), 1000) - 100;
+      item = { id: uuid(), type, sortOrder, deletedAt: null };
+      cache.items.unshift(item);
+    }
+    Object.assign(item, {
+      title, startDate, endDate, done: type === 'task' && !!data.done,
+      content: String(data.content || ''), color: COLOR_KEYS.includes(data.color) ? data.color : 'blue'
+    });
+  } else if (action.type === 'toggle' && item && item.type === 'task') {
+    item.done = !item.done;
+  } else if (action.type === 'delete' && item) {
+    item.deletedAt = now;
+  } else {
+    throw new Error(tr('Unknown action.', '操作无效。'));
+  }
+  item.updatedAt = now;
+}
+
+async function previewWidget(cache, family) {
+  const widget = buildWidget(cache, family);
+  if (family === 'small') await widget.presentSmall();
+  else if (family === 'large') await widget.presentLarge();
+  else await widget.presentMedium();
 }
 
 async function runInteractiveApp(cache) {
-  let currentTab = 'today'; // 'today' | 'week' | 'all' | 'notes'
-  await syncWithCloud(cache);
-
-  const table = new UITable();
-  table.showSeparators = true;
-
-  const render = () => {
-    table.removeAllRows();
-    const creds = getCreds();
-    const today = todayStr();
-    const weekEnd = addDays(today, 6);
-
-    // Top Action Bar
-    const topRow = new UITableRow();
-    topRow.isHeader = true;
-    topRow.height = 46;
-
-    const btnTabs = [
-      ['today', 'Today'],
-      ['week', '7 Days'],
-      ['all', 'All'],
-      ['notes', 'Notes']
-    ];
-    for (const [id, label] of btnTabs) {
-      const cell = topRow.addButton(currentTab === id ? `[${label}]` : label);
-      cell.centerAligned();
-      cell.onTap = () => {
-        currentTab = id;
-        render();
-      };
-    }
-    table.addRow(topRow);
-
-    // Controls Row (+ Task, + Note, Sync/Account)
-    const ctrlRow = new UITableRow();
-    ctrlRow.height = 42;
-    const addTaskBtn = ctrlRow.addButton('+ Task');
-    addTaskBtn.leftAligned();
-    addTaskBtn.onTap = async () => {
-      await addNewItemFlow(cache, 'task');
-      render();
-    };
-    const addNoteBtn = ctrlRow.addButton('+ Note');
-    addNoteBtn.centerAligned();
-    addNoteBtn.onTap = async () => {
-      await addNewItemFlow(cache, 'note');
-      render();
-    };
-    const acctBtn = ctrlRow.addButton(creds.token ? '● Account' : '○ Sign In');
-    acctBtn.rightAligned();
-    acctBtn.onTap = async () => {
-      await showAuthFlow(cache);
-      render();
-    };
-    table.addRow(ctrlRow);
-
-    // Filtered List
-    let list = activeItems(cache);
-    if (currentTab === 'today') {
-      list = list.filter((i) => i.type === 'task' && i.startDate <= today && i.endDate >= today);
-    } else if (currentTab === 'week') {
-      list = list.filter((i) => i.type === 'task' && i.endDate >= today && i.startDate <= weekEnd);
-    } else if (currentTab === 'all') {
-      list = list.filter((i) => i.type === 'task');
-    } else {
-      list = list.filter((i) => i.type === 'note');
-    }
-
-    // Active first, completed below
-    list.sort((a, b) => Number(a.done) - Number(b.done) || (a.sortOrder ?? 0) - (b.sortOrder ?? 0));
-
-    if (list.length === 0) {
-      const emptyRow = new UITableRow();
-      emptyRow.height = 56;
-      const cell = emptyRow.addText('Nothing here yet');
-      cell.titleColor = Color.gray();
-      cell.centerAligned();
-      table.addRow(emptyRow);
-    } else {
-      for (const item of list) {
-        const row = new UITableRow();
-        row.height = 58;
-        row.dismissOnSelect = false;
-
-        const stats = checkStats(item.content);
-        const subtitleParts = [];
-        if (item.type === 'task') {
-          subtitleParts.push(
-            item.startDate === item.endDate
-              ? shortMD(item.startDate)
-              : `${shortMD(item.startDate)}–${shortMD(item.endDate)}`
-          );
-        } else {
-          subtitleParts.push(shortMD(item.startDate));
-        }
-        if (stats.total > 0) subtitleParts.push(`${stats.done}/${stats.total}`);
-
-        const prefix = item.type === 'task' ? (item.done ? '✓ ' : '○ ') : '✎ ';
-        const main = row.addText(`${prefix}${item.title || 'Untitled'}`, subtitleParts.join(' · '));
-        main.titleFont = Font.mediumSystemFont(15);
-        main.subtitleFont = Font.systemFont(12);
-        main.titleColor = item.done ? Color.gray() : Color.dynamic(new Color('#1D1D1F'), new Color('#F5F5F7'));
-        main.subtitleColor = Color.gray();
-        main.widthWeight = 82;
-
-        if (item.type === 'task') {
-          const toggle = row.addButton(item.done ? 'Undo' : 'Done');
-          toggle.widthWeight = 18;
-          toggle.rightAligned();
-          toggle.onTap = async () => {
-            item.done = !item.done;
-            item.updatedAt = Date.now();
-            saveCache(cache);
-            render();
-            await syncWithCloud(cache);
-            render();
-          };
-        }
-
-        row.onSelect = async () => {
-          await editItemFlow(cache, item);
-          render();
-        };
-        table.addRow(row);
+  const view = new WebView();
+  const route = args.queryParameters || {};
+  const initial = { ...pageState(cache), zh: chinese, colors: COLOR_HEX, route };
+  await view.loadHTML(calendarHTML(initial));
+  // Wait for user input or dismissal without polling or reloading the page.
+  const closed = view.present(true).then(() => null);
+  while (true) {
+    const action = await Promise.race([closed, view.evaluateJavaScript('window.nextAction(completion)', true)]);
+    if (!action) break;
+    let error = '';
+    let changed = false;
+    try {
+      if (action.type === 'account') await showAuthFlow(cache);
+      else if (action.type === 'preview') await previewWidget(cache, action.family);
+      else {
+        // Commit locally before acknowledging the edit or attempting a network request.
+        const next = { ...cache, items: cache.items.map(item => ({ ...item })) };
+        applyChange(next, action);
+        saveCache(next);
+        cache.items = next.items;
+        changed = true;
       }
+    } catch (err) {
+      error = err.message || String(err);
     }
-
-    table.reload();
-  };
-
-  render();
-  await table.present(false);
+    const reply = { ...pageState(cache), error, type: action.type };
+    try {
+      await view.evaluateJavaScript(`window.receive(${pageJSON(reply)})`, false);
+    } finally {
+      if (changed) await syncWithCloud(cache);
+    }
+  }
 }
 
-// ============== Entry Point ==============
 async function main() {
   const cache = loadCache();
+  await syncWithCloud(cache);
   if (config.runsInWidget) {
-    const widget = await buildWidget(cache);
-    Script.setWidget(widget);
+    Script.setWidget(buildWidget(cache));
   } else {
-    await runInteractiveApp(cache);
+    const route = args.queryParameters || {};
+    if (route.action === 'preview') await previewWidget(cache, route.family || 'medium');
+    else await runInteractiveApp(cache);
   }
   Script.complete();
 }

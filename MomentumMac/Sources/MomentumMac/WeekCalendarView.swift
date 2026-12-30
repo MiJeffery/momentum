@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 private enum WeekDragSession {
@@ -13,7 +14,7 @@ struct WeekCalendarView: View {
     @State private var dragSession: WeekDragSession? = nil
     @State private var lastClickId: String? = nil
     @State private var lastClickTime: Date = .distantPast
-    @State private var gridWidth: CGFloat = 600
+    @State private var lastEmptyClick: (day: String, point: CGPoint, time: Date)?
 
     private let today = DateHelper.today()
 
@@ -131,8 +132,6 @@ struct WeekCalendarView: View {
                         .contentShape(Rectangle())
                         .gesture(unifiedWeekDragGesture(colW: colW))
                     }
-                    .onAppear { gridWidth = geo.size.width }
-                    .onChange(of: geo.size.width) { _, w in gridWidth = w }
                     .onPreferenceChange(BarHitBoxKey.self) { barHitBoxes = $0 }
                 }
             }
@@ -260,14 +259,30 @@ struct WeekCalendarView: View {
             }
             .onEnded { value in
                 defer { dragSession = nil }
-                if case .bar(let taskId, _, let originDate, _, _, let dragged) = dragSession, !dragged {
+                // Only a press that stayed on empty space can be part of a double-click.
+                // A bar interaction or a completed drag-to-create breaks the sequence.
+                let previous = lastEmptyClick
+                lastEmptyClick = nil
+                if case .emptyPending(let day) = dragSession {
+                    lastClickId = nil
+                    let point = value.startLocation
+                    guard hypot(value.translation.width, value.translation.height) < 5,
+                          dateAt(x: value.location.x, colW: colW) == day else { return }
+                    if let previous, previous.day == day,
+                       value.time.timeIntervalSince(previous.time) <= NSEvent.doubleClickInterval,
+                       hypot(point.x - previous.point.x, point.y - previous.point.y) < 5 {
+                        let item = store.createNewItem(startDate: day, endDate: day)
+                        store.titleFocusRequest = item.id
+                    } else {
+                        lastEmptyClick = (day, point, value.time)
+                    }
+                } else if case .bar(let taskId, _, _, _, _, let dragged) = dragSession, !dragged {
                     let now = Date()
                     let isDouble = (lastClickId == taskId) && now.timeIntervalSince(lastClickTime) < 0.34
                     lastClickId = taskId
                     lastClickTime = now
                     store.selectedId = taskId
                     store.dayScope = isDouble ? dateAt(x: value.location.x, colW: colW) : nil
-                    _ = originDate
                 }
             }
     }

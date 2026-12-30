@@ -6,6 +6,7 @@ struct TyporaEditorView: View {
 
     @State private var loadedKey: String = ""
     @State private var editorText: String = ""
+    @FocusState private var titleFocused: Bool
 
     private var item: MomentumItem? {
         store.selectedItem
@@ -67,6 +68,12 @@ struct TyporaEditorView: View {
                     )
                 )
                 .textFieldStyle(.plain)
+                .focused($titleFocused)
+                .onChange(of: store.titleFocusRequest, initial: true) { _, requestedId in
+                    guard requestedId == item.id else { return }
+                    titleFocused = true
+                    store.titleFocusRequest = nil
+                }
                 .font(.system(size: 19, weight: .semibold))
                 .foregroundStyle(item.done ? .secondary : .primary)
                 .strikethrough(item.done)

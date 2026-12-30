@@ -7,16 +7,15 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag (e.g. v1.0.0)"
+        description: "Release tag (e.g. v1.0.1)"
         required: true
-        default: "v1.0.0"
 
 permissions:
   contents: write
 
 jobs:
   release:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
 
@@ -27,12 +26,11 @@ jobs:
 
       - name: Resolve version
         id: meta
+        env:
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" ]]; then
-            TAG="${{ inputs.tag }}"
-          else
-            TAG="${GITHUB_REF_NAME}"
-          fi
+          TAG="$RELEASE_TAG"
+          git check-ref-format "refs/tags/$TAG"
           VERSION="${TAG#v}"
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
@@ -54,6 +52,8 @@ jobs:
         run: |
           chmod +x MomentumMac/scripts/build-app.sh MomentumMac/scripts/build-dmg.sh
           bash MomentumMac/scripts/build-dmg.sh
+          lipo MomentumMac/build/Momentum.app/Contents/MacOS/Momentum -verify_arch arm64
+          codesign --verify --deep --strict MomentumMac/build/Momentum.app
 
       - name: Collect installers and package Momentum CLI
         env:
@@ -100,7 +100,8 @@ jobs:
               "",
               "### iOS (Scriptable)",
               `- [Download Momentum-iOS.scriptable](https://github.com/${REPO}/releases/download/${TAG}/Momentum-iOS.scriptable) on your iPhone or iPad. In Files, share it with [Scriptable](https://scriptable.app/) and confirm the import.`,
-              "- [Run Momentum](https://open.scriptable.app/run/Momentum) after importing. Tasks are cached on this device. Sign in to sync with Momentum."
+              "- [Run Momentum](https://open.scriptable.app/run/Momentum) after importing. Tap Widgets to preview all three sizes. Open the account menu to sync.",
+              "- In Week view on iPhone or Mac, double-tap or double-click a blank column to create a task for that date."
             ].join("\n");
             fs.writeFileSync("dist/RELEASE_NOTES.md", notes);
           '

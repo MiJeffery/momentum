@@ -27,6 +27,7 @@ final class AppStore {
     var weekStart: String = DateHelper.mondayOf(DateHelper.today())
     var selectedId: String? = nil
     var dayScope: String? = nil
+    var titleFocusRequest: String?
 
     // Account & Sync state
     var serverURL: String

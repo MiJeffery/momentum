@@ -26,10 +26,15 @@ jobs:
         run: npm test
 
   build-macos:
-    runs-on: macos-15
+    # Use the Intel pool when GitHub's arm64 runners are capacity constrained.
+    runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
       - name: Compile and sign Momentum.app
+        env:
+          TARGET_ARCH: arm64
         run: bash MomentumMac/scripts/build-app.sh
-      - name: Verify code signature
-        run: codesign --verify --deep --strict MomentumMac/build/Momentum.app
+      - name: Verify Apple Silicon binary and signature
+        run: |
+          lipo MomentumMac/build/Momentum.app/Contents/MacOS/Momentum -verify_arch arm64
+          codesign --verify --deep --strict MomentumMac/build/Momentum.app

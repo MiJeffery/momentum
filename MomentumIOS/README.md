@@ -4,12 +4,27 @@ Run Momentum right on your iPhone/iPad via [Scriptable](https://scriptable.app/)
 
 ## Install on iPhone or iPad
 
-1. Install [Scriptable](https://scriptable.app/) and [download the latest Momentum import](https://github.com/MiJeffery/momentum/releases/latest/download/Momentum-iOS.scriptable).
+1. Install [Scriptable](https://scriptable.app/) and [download the calendar and widgets from main](https://github.com/MiJeffery/momentum/raw/refs/heads/main/MomentumIOS/Momentum.scriptable).
 2. Save the file under **On My iPhone** or **On My iPad**. In **Files**, select **Share** → **Scriptable** and confirm the import.
-3. [Run Momentum](https://open.scriptable.app/run/Momentum) or tap the script in Scriptable. You can create tasks offline. To sync, tap **Sign In** and use your email and password or **Paste Token** with a token from the Mac app or `momentum auth token`.
-4. Add a Scriptable Home Screen widget and select `Momentum`. Tap the widget to open the script.
+3. [Run Momentum](https://open.scriptable.app/run/Momentum) or tap the script in Scriptable. Use it offline or sign in from the account icon. You can use your email and password or paste a token from the Mac app or `momentum auth token`.
 
 **Upgrading from the original JS?** Sync any pending changes in the old script first. This version keeps the local `momentum_cache.json` and leaves the separate iCloud cache untouched. Changes saved only to the iCloud file do not transfer automatically. Sign in with the same Momentum account to retrieve synced tasks.
+
+## Home Screen widgets
+
+Tap **Widgets** at the top of the calendar for a native preview using your own tasks, even when signed out.
+
+| Size | What you see |
+| --- | --- |
+| [Small](https://open.scriptable.app/run/Momentum?action=preview&family=small) | Date, progress and the first unfinished task |
+| [Medium](https://open.scriptable.app/run/Momentum?action=preview&family=medium) | Up to three tasks, checklist counts and an add button |
+| [Large](https://open.scriptable.app/run/Momentum?action=preview&family=large) | A Monday-first calendar with multi-day bars and up to five tasks |
+
+1. Touch and hold an empty area of the Home Screen, then tap **Edit** → **Add Widget**.
+2. Search for **Scriptable**, choose a size, and tap **Add Widget**.
+3. Touch and hold the widget, tap **Edit Widget**, and set **Script** to the imported Momentum script.
+
+If you have multiple copies, choose the one with the new calendar. Tap a task on the medium or large widget to edit it, or tap **+** to add a task. iOS controls when the Home Screen refreshes.
 
 ## Manual setup
 
@@ -22,14 +37,17 @@ If an iCloud prompt appears before you run the script, you can skip the file imp
 | [New blank script](https://open.scriptable.app/add) | `scriptable:///add` |
 | [Edit Momentum](https://open.scriptable.app/open/Momentum) | `scriptable:///open/Momentum` |
 | [Run Momentum](https://open.scriptable.app/run/Momentum) | `scriptable:///run/Momentum` |
+| [New task](https://open.scriptable.app/run/Momentum?action=new) | `scriptable:///run/Momentum?action=new` |
+| [Widget picker](https://open.scriptable.app/run/Momentum?action=widgets) | `scriptable:///run/Momentum?action=widgets` |
 
 Install the script before using the edit or run links. If you rename it, replace `Momentum` with the URL-encoded script name.
 
 ## Features
 - **Offline-first cache** in Scriptable’s on-device storage.
 - **LWW delta sync** with `https://momentum.loomaic.tech` (or your own self-hosted Worker URL).
-- **Home Screen Widgets** displaying today's active tasks, color dots, multi-day spans, and `[ ]` checklist progress (`2/5`).
-- **Interactive App** with Today / 7 Days / All / Notes tabs, quick add, 1-tap complete, interactive `[ ]` checkbox toggling, and quick markdown note appending.
+- **Day, Week, Month and Notes** with English and Chinese labels and automatic light and dark appearance.
+- **Calendar editing.** Tap a date to see its tasks. Double-tap an empty week or month cell to draft a task for that day. Tap a colored bar to edit dates, color and Markdown.
+- **Task lists.** Tap a circle to mark a task complete. Use **All tasks** to search across dates. In the editor, tap individual checklist rows, then save the changes.
 
 ## Development
 
