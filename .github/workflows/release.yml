@@ -36,10 +36,15 @@ jobs:
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
 
-      - name: Validate iOS Scriptable & test CLI
+      - name: Validate iOS script and import package
         run: |
-          node --check MomentumIOS/Momentum.js
-          cd MomentumCLI && npm test
+          node --input-type=module --check < MomentumIOS/Momentum.js
+          node MomentumIOS/package.mjs --check
+          node --test MomentumIOS/test/*.test.mjs
+
+      - name: Run Momentum CLI tests
+        working-directory: MomentumCLI
+        run: npm test
 
       - name: Build macOS DMG & ZIP installer (arm64)
         env:
@@ -49,14 +54,14 @@ jobs:
           chmod +x MomentumMac/scripts/build-app.sh MomentumMac/scripts/build-dmg.sh
           bash MomentumMac/scripts/build-dmg.sh
 
-      - name: Package Momentum CLI tarball
+      - name: Collect installers and package Momentum CLI
         env:
           VERSION: ${{ steps.meta.outputs.version }}
         run: |
           mkdir -p dist
           cp MomentumMac/build/Momentum-v${VERSION}-macOS-arm64.dmg dist/
           cp MomentumMac/build/Momentum-v${VERSION}-macOS-arm64.zip dist/
-          cp MomentumIOS/Momentum.js dist/Momentum-iOS-Scriptable.js
+          cp MomentumIOS/Momentum.scriptable dist/Momentum-iOS.scriptable
           cd MomentumCLI
           npm version "$VERSION" --no-git-tag-version --allow-same-version
           TARBALL="$(npm pack --pack-destination ../dist | tail -n 1)"
@@ -93,7 +98,8 @@ jobs:
               "```",
               "",
               "### iOS (Scriptable)",
-              "- Download `Momentum-iOS-Scriptable.js` and import it into the iOS [Scriptable](https://scriptable.app/) app for interactive tasks and Home Screen Widgets."
+              `- [Download Momentum-iOS.scriptable](https://github.com/${REPO}/releases/download/${TAG}/Momentum-iOS.scriptable) on your iPhone or iPad. In Files, share it with [Scriptable](https://scriptable.app/) and confirm the import.`,
+              "- [Run Momentum](https://open.scriptable.app/run/Momentum) after importing. Tasks are cached on this device. Sign in to sync with Momentum."
             ].join("\n");
             fs.writeFileSync("dist/RELEASE_NOTES.md", notes);
           '

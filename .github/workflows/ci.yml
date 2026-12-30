@@ -14,8 +14,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
-      - name: Check iOS Scriptable syntax
-        run: node --check MomentumIOS/Momentum.js
+      - name: Check iOS script and import package
+        run: |
+          node --input-type=module --check < MomentumIOS/Momentum.js
+          node MomentumIOS/package.mjs --check
+      - name: Run Scriptable regression tests
+        run: node --test MomentumIOS/test/*.test.mjs
       - name: Run Momentum CLI tests
         working-directory: MomentumCLI
         run: npm test

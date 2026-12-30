@@ -71,41 +71,31 @@ function checkStats(content) {
 }
 
 // ============== Local Cache & Credentials ==============
-function getFileManager() {
-  try {
-    return FileManager.iCloud();
-  } catch {
-    return FileManager.local();
-  }
-}
-
-function cachePath(fm) {
-  return fm.joinPath(fm.documentsDirectory(), CACHE_FILENAME);
-}
+// Keep the offline copy on the device. Account sync uses the Momentum API.
+const localFiles = FileManager.local();
+const cachePath = localFiles.joinPath(localFiles.documentsDirectory(), CACHE_FILENAME);
 
 function loadCache() {
-  const fm = getFileManager();
-  const p = cachePath(fm);
-  if (!fm.fileExists(p)) {
+  if (!localFiles.fileExists(cachePath)) {
     return { lastSyncedAt: 0, items: [] };
   }
+  const contents = localFiles.readString(cachePath);
   try {
-    if (fm.isFileStoredIniCloud && fm.isFileStoredIniCloud(p)) {
-      fm.downloadFileFromiCloud(p);
-    }
-    const parsed = JSON.parse(fm.readString(p));
+    const parsed = JSON.parse(contents);
+    if (!parsed || !Array.isArray(parsed.items)) throw new Error('Invalid Momentum cache');
     return {
       lastSyncedAt: Number(parsed.lastSyncedAt) || 0,
-      items: Array.isArray(parsed.items) ? parsed.items : []
+      items: parsed.items
     };
   } catch {
+    // Preserve a damaged file before a fresh sync can overwrite it.
+    localFiles.move(cachePath, cachePath + '.' + Date.now() + '.bak');
     return { lastSyncedAt: 0, items: [] };
   }
 }
 
 function saveCache(cache) {
-  const fm = getFileManager();
-  fm.writeString(cachePath(fm), JSON.stringify(cache));
+  localFiles.writeString(cachePath, JSON.stringify(cache));
 }
 
 function getCreds() {
@@ -130,8 +120,9 @@ function clearCreds() {
 async function apiRequest(server, path, method, body, token) {
   const req = new Request(`${server.replace(/\/+$/, '')}${path}`);
   req.method = method;
-  req.headers = { 'Content-Type': 'application/json' };
-  if (token) req.headers.Authorization = `Bearer ${token}`;
+  const headers = { 'Content-Type': 'application/json' };
+  if (token) headers.Authorization = `Bearer ${token}`;
+  req.headers = headers;
   if (body !== undefined) req.body = JSON.stringify(body);
   req.timeoutInterval = 15;
   const json = await req.loadJSON();
@@ -188,6 +179,7 @@ async function syncWithCloud(cache) {
 async function buildWidget(cache) {
   await syncWithCloud(cache);
   const w = new ListWidget();
+  w.url = URLScheme.forRunningScript();
   w.backgroundColor = Color.dynamic(new Color('#FFFFFF'), new Color('#1C1C1E'));
   w.setPadding(14, 15, 14, 15);
 
@@ -253,7 +245,7 @@ async function buildWidget(cache) {
     const stats = checkStats(task.content);
     if (stats.total > 0 && family !== 'small') {
       const ratio = row.addText(`${stats.done}/${stats.total}`);
-      ratio.font = Font.monospacedSystemFont(11, Font.regularSystemFont(11));
+      ratio.font = Font.regularMonospacedSystemFont(11);
       ratio.textColor = Color.gray();
     } else if (task.startDate !== task.endDate && family !== 'small') {
       const span = row.addText(`${shortMD(task.startDate)}–${shortMD(task.endDate)}`);
@@ -701,3 +693,27 @@ async function main() {
 }
 
 await main();
+
+/*
+MIT License
+
+Copyright (c) 2026 MiJeffery
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+*/

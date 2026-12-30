@@ -9,7 +9,7 @@ One simple mental model everywhere: **just a task (with a date span & color) + o
 | Client | Directory | Highlights |
 | --- | --- | --- |
 | **macOS Native App** | [`MomentumMac/`](./MomentumMac) | Native SwiftUI + `NSTextView` Typora live Markdown editor, continuous infinite-scrolling month calendar, connected multi-day color bars, drag-to-move/resize/reorder, single-click whole task & double-click day section, English/Chinese live switch, background auto-sync & GitHub OAuth |
-| **iOS Scriptable** | [`MomentumIOS/`](./MomentumIOS) | Home Screen Widgets (Small/Medium/Large) + interactive iOS task/checklist/note UI via [Scriptable](https://scriptable.app/), offline iCloud/local cache & delta sync |
+| **iOS Scriptable** | [`MomentumIOS/`](./MomentumIOS) | Home Screen Widgets (Small/Medium/Large) + interactive iOS tasks, checklists and notes via [Scriptable](https://scriptable.app/), on-device storage and optional Momentum sync |
 | **Agent & Terminal CLI** | [`MomentumCLI/`](./MomentumCLI) | Zero-dependency English Node.js CLI with `--json` on every command — designed for terminal workflows and AI Agents (Dots, Codex, Claude, etc.) |
 
 ---
@@ -30,10 +30,11 @@ open MomentumMac/build/Momentum.app
 - Click **Copy Token** in the Account popover to reuse your session token in iOS Scriptable or the CLI.
 
 ### 2. iOS (Scriptable)
-See [`MomentumIOS/README.md`](./MomentumIOS/README.md).
-1. Download `Momentum-iOS-Scriptable.js` from [Releases](https://github.com/MiJeffery/momentum/releases) (or copy [`MomentumIOS/Momentum.js`](./MomentumIOS/Momentum.js)) into the iOS **Scriptable** app.
-2. Run it and sign in (via Email/Password or **Paste Token** from the Mac app / CLI).
-3. Add a Scriptable Home Screen Widget and choose `Momentum`.
+1. Install [Scriptable](https://scriptable.app/) and [download Momentum for iOS](https://github.com/MiJeffery/momentum/releases/latest/download/Momentum-iOS.scriptable).
+2. In **Files**, share the downloaded `.scriptable` file with **Scriptable** and confirm the import.
+3. [Run Momentum](https://open.scriptable.app/run/Momentum). Tap **Sign In** to sync with your Mac or CLI. For a Home Screen widget, add **Scriptable** and select `Momentum`.
+
+If you see an iCloud prompt during import, follow the [manual setup instructions](./MomentumIOS/README.md#manual-setup).
 
 ### 3. CLI (for Humans & AI Agents)
 See [`MomentumCLI/README.md`](./MomentumCLI/README.md).
