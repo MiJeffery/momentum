@@ -117,14 +117,14 @@ function clearCreds() {
 }
 
 // ============== Cloud Sync API ==============
-async function apiRequest(server, path, method, body, token) {
+async function apiRequest(server, path, method, body, token, timeout = 15) {
   const req = new Request(`${server.replace(/\/+$/, '')}${path}`);
   req.method = method;
   const headers = { 'Content-Type': 'application/json' };
   if (token) headers.Authorization = `Bearer ${token}`;
   req.headers = headers;
   if (body !== undefined) req.body = JSON.stringify(body);
-  req.timeoutInterval = config.runsInWidget ? 4 : 15;
+  req.timeoutInterval = config.runsInWidget ? 4 : timeout;
   const json = await req.loadJSON();
   const status = req.response ? req.response.statusCode : 200;
   if (status >= 400) {
@@ -133,40 +133,59 @@ async function apiRequest(server, path, method, body, token) {
   return json;
 }
 
+function hasID(item) {
+  return item && typeof item.id === 'string' && item.id.length > 0;
+}
+
+function validDate(date) {
+  return typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date) && addDays(date, 0) === date;
+}
+
+// Older caches may only have one date. Repair the display copy, never the stored record.
 function activeItems(cache) {
+  const today = todayStr();
   return cache.items
-    .filter((i) => !i.deletedAt)
+    .filter(i => hasID(i) && !i.deletedAt)
+    .map(i => {
+      const end = validDate(i.endDate) ? i.endDate : '';
+      const startDate = validDate(i.startDate) ? i.startDate : end || today;
+      return {
+        ...i, startDate, endDate: end < startDate ? startDate : end,
+        title: typeof i.title === 'string' ? i.title : '',
+        content: typeof i.content === 'string' ? i.content : '',
+        color: COLOR_KEYS.includes(i.color) ? i.color : 'blue'
+      };
+    })
     .sort((a, b) => (a.sortOrder ?? 0) - (b.sortOrder ?? 0) || (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
 }
 
 function mergeLWW(cache, remoteItems) {
-  const map = new Map(cache.items.map((i) => [i.id, i]));
+  const map = new Map(cache.items.filter(hasID).map(i => [i.id, i]));
   for (const r of remoteItems) {
     const existing = map.get(r.id);
     if (!existing || (r.updatedAt ?? 0) >= (existing.updatedAt ?? 0)) {
       map.set(r.id, r);
     }
   }
-  cache.items = Array.from(map.values());
+  cache.items = [...map.values(), ...cache.items.filter(i => !hasID(i))];
 }
 
-async function syncWithCloud(cache) {
+async function syncWithCloud(cache, timeout) {
   const creds = getCreds();
   if (!creds.token) return { ok: false, reason: 'not_signed_in' };
 
-  const pending = cache.items.filter((i) => (i.updatedAt ?? 0) > cache.lastSyncedAt);
+  const pending = cache.items.filter(i => hasID(i) && (i.updatedAt ?? 0) > cache.lastSyncedAt);
   try {
     const res = await apiRequest(
       creds.server,
       '/api/sync',
       'POST',
       { lastSyncedAt: cache.lastSyncedAt, changes: pending },
-      creds.token
+      creds.token, timeout
     );
-    if (Array.isArray(res.items) && res.items.length > 0) {
-      mergeLWW(cache, res.items);
-    }
-    const maxItemTs = (res.items || []).reduce((m, i) => Math.max(m, i.updatedAt || 0), 0);
+    const received = Array.isArray(res.items) ? res.items.filter(hasID) : [];
+    if (received.length) mergeLWW(cache, received);
+    const maxItemTs = received.reduce((m, i) => Math.max(m, Number(i.updatedAt) || 0), 0);
     cache.lastSyncedAt = Math.max(cache.lastSyncedAt, res.serverTime || 0, maxItemTs);
     saveCache(cache);
     return { ok: true };
@@ -532,6 +551,10 @@ async function showAuthFlow(cache) {
   }
 }
 
+function calendarScript(initial) {
+  return `(${calendarApp.toString()})(${pageJSON(initial)});`;
+}
+
 function calendarHTML(initial) {
   return `<!doctype html><html lang="${initial.zh ? 'zh-CN' : 'en'}">
 <head><meta charset="utf-8">
@@ -661,18 +684,17 @@ summary{color:var(--blue);cursor:pointer;padding:6px 0}
 @media(min-width:600px){main{padding:24px}.grid{min-height:215px}.month .grid{min-height:86px}.month .bar{font-size:12px}.month .lanes{grid-auto-rows:21px}.bar{font-size:14px}dialog{margin:auto;border-radius:22px}}
 @media(max-width:365px){main{padding-left:10px;padding-right:10px}h1{font-size:20px}.wordmark{font-size:19px}.controls button{min-width:27px}.bar{padding-left:5px;font-size:11px}.new{padding:0 10px}.section{gap:5px}}
 </style></head>
-<body><main id="app"></main><dialog id="sheet"></dialog><div id="notice" role="status"></div>
-<script>(${calendarApp.toString()})(${pageJSON(initial)});</script></body></html>`;
+<body><main id="app">${calendarApp(initial, true)}</main><dialog id="sheet"></dialog><div id="notice" role="status"></div>
+<script>${calendarScript(initial)}</script></body></html>`;
 }
 
-// Runs in the isolated local WebView. Text from tasks is never inserted as HTML.
-function calendarApp(state) {
+// Render the first week in Scriptable so the page has content before WebKit runs any JS.
+// The WebView uses the same renderer for navigation and later updates.
+function calendarApp(state, renderOnly = false) {
   const { today, colors, route } = state;
   let zh = state.zh;
   const t = (en, cn) => zh ? cn : en;
   const byId = id => document.getElementById(id);
-  const main = byId('app');
-  const sheet = byId('sheet');
   const escape = text => String(text ?? '').replace(/[&<>"']/g, c => ({
     '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;'
   })[c]);
@@ -709,6 +731,11 @@ function calendarApp(state) {
     return match ? [{index,done:match[1]!==' ',label:match[2]}] : [];
   });
   let mode = 'week', date = today, all = false, query = '', lastCell = null;
+  if (renderOnly) return render();
+
+  const main = byId('app');
+  const sheet = byId('sheet');
+  let waitingForItem = route.action === 'item' && !get(route.id);
   let pending = null, waiter = null, busy = false, timer;
   function notice(text) {
     byId('notice').textContent = text;
@@ -731,6 +758,15 @@ function calendarApp(state) {
     } else pending = action;
   }
   window.receive = reply => {
+    // A slow launch sync must not dismiss an editor or acknowledge a queued edit.
+    if (reply.type === 'sync') {
+      state.items = reply.items;
+      if (byId('search')) byId('agenda').innerHTML = agenda();
+      else draw();
+      if (waitingForItem && !sheet.open && get(route.id)) showEditor(get(route.id));
+      waitingForItem = false;
+      return;
+    }
     busy = false;
     if (reply.error) {
       if (sheet.open) byId('formError').textContent = reply.error;
@@ -825,27 +861,30 @@ function calendarApp(state) {
     const heading = notes ? labels.notes : all ? t('All tasks','全部任务') : date===today ? t('Today','今天') : `${md(date)} · ${days[dow(date)]}`;
     const count = notes ? items.length : `${items.filter(i=>i.done).length}/${items.length}`;
     const empty = query ? t('No matches','没有匹配的记录') : notes ? t('No notes yet','还没有笔记') : all ? t('No tasks yet','还没有任务') : t('Nothing scheduled','这天暂无安排');
-    byId('agenda').innerHTML = `<div class="section"><h2>${heading}</h2><span class="count">${items.length?count:''}</span>
+    return `<div class="section"><h2>${heading}</h2><span class="count">${items.length?count:''}</span>
       <button class="new" data-action="new" aria-label="${notes?t('New note','新建笔记'):t('New task','新建任务')}">${icon('plus')}</button></div>
       <div class="panel">${items.length ? items.map(itemRow).join('') :
         `<div class="empty">${icon(query?'search':notes?'note':'calendar')}<strong>${empty}</strong></div>`}</div>
       ${notes?'':`<button class="more" data-action="all">${icon(all?'calendar':'list')}${all?t('Back to calendar','返回日历'):t('All tasks','全部任务')}${icon('next')}</button>`}`;
   }
 
-  function draw() {
+  function render() {
     labels = { day:t('Day','日'), week:t('Week','周'), month:t('Month','月'), notes:t('Notes','笔记') };
     days = t('Mon Tue Wed Thu Fri Sat Sun'.split(' '), [...'一二三四五六日']);
     const first = monday(date);
     const label = mode==='week' ? `${md(first)} – ${md(plus(first,6))}` :
       mode==='month' ? (zh?`${date.slice(0,4)}年${monthName(date)}`:`${monthName(date)} ${date.slice(0,4)}`) : dayName(date);
-    main.innerHTML = `<header class="top"><div class="wordmark">${mark}Momentum</div>
+    return `<header class="top"><div class="wordmark">${mark}Momentum</div>
       <button class="widget" data-action="widgets">${icon('widget')}${t('Widgets','小组件')}</button>
       <button class="account${state.signedIn?' on':''}" data-action="account" aria-label="${state.signedIn?t('Account','账号'):t('Sign in','登录')}">${icon('person')}</button></header>
       <nav class="tabs">${Object.keys(labels).map(key=>`<button data-mode="${key}" aria-pressed="${!all&&mode===key}" class="${!all&&mode===key?'active':''}">${labels[key]}</button>`).join('')}</nav>
       ${mode==='notes'||all?`<label class="search" style="margin-top:17px">${icon('search')}<input id="search" type="search" value="${escape(query)}" placeholder="${t('Search','搜索')}"></label>`:
         `<div class="pager"><h1>${label}</h1><div class="controls"><button data-delta="-1" aria-label="${t('Previous','上一个')}">${icon('prev')}</button><button data-action="today">${t('Today','今天')}</button><button data-delta="1" aria-label="${t('Next','下一个')}">${icon('next')}</button></div></div>${calendar()}`}
-      <section id="agenda"></section>`;
-    agenda();
+      <section id="agenda">${agenda()}</section>`;
+  }
+
+  function draw() {
+    main.innerHTML = render();
   }
   function showSheet(body) {
     sheet.innerHTML = `${body}<p id="formError" role="alert" style="color:#e14d47"></p>`;
@@ -929,7 +968,7 @@ function calendarApp(state) {
 
   document.addEventListener('input', event => {
     const key = event.target.id;
-    if (key==='search') { query = event.target.value; agenda(); }
+    if (key==='search') { query = event.target.value; byId('agenda').innerHTML = agenda(); }
     if (key==='content') refreshChecks();
     if ((key==='start'||key==='end') && byId('start').value > byId('end').value) {
       byId(key==='start'?'end':'start').value = event.target.value;
@@ -938,6 +977,7 @@ function calendarApp(state) {
   document.addEventListener('click', event => {
     const button = event.target.closest('button');
     if (!button || busy) return;
+    waitingForItem = false;
     const d = button.dataset;
     const prev = lastCell;
     lastCell = null;
@@ -1004,6 +1044,7 @@ function calendarApp(state) {
   if (route.action === 'new') showEditor();
   if (route.action === 'item' && get(route.id)) showEditor(get(route.id));
   if (route.action === 'widgets') widgetPicker();
+  window.momentumReady = true;
 }
 
 // Only task data crosses into the local page. Tokens and native account dialogs stay in Scriptable.
@@ -1019,7 +1060,7 @@ function applyChange(cache, action) {
   const data = action.item || {};
   const now = Math.max(Date.now(), cache.lastSyncedAt + 1);
   const id = action.type === 'save' ? data.id : action.id;
-  let item = id && cache.items.find(i => i.id === id && !i.deletedAt);
+  let item = id && cache.items.find(i => hasID(i) && i.id === id && !i.deletedAt);
   if (id && !item) throw new Error(tr('This item is no longer available.', '这条记录已不存在。'));
   if (action.type === 'save') {
     const title = String(data.title || '').trim();
@@ -1027,8 +1068,7 @@ function applyChange(cache, action) {
     const type = item ? item.type : data.type === 'note' ? 'note' : 'task';
     const startDate = data.startDate || todayStr();
     const endDate = data.endDate || startDate;
-    const valid = date => /^\d{4}-\d{2}-\d{2}$/.test(date) && addDays(date, 0) === date;
-    if (!valid(startDate) || !valid(endDate) || endDate < startDate) {
+    if (!validDate(startDate) || !validDate(endDate) || endDate < startDate) {
       throw new Error(tr('Check the date range.', '请检查起止日期。'));
     }
     if (!item) {
@@ -1057,13 +1097,121 @@ async function previewWidget(cache, family) {
   else await widget.presentMedium();
 }
 
-async function runInteractiveApp(cache) {
+function commitAction(cache, action) {
+  const next = { ...cache, items: cache.items.map(item => hasID(item) ? { ...item } : item) };
+  applyChange(next, action);
+  saveCache(next);
+  cache.items = next.items;
+}
+
+async function runNativeList(cache) {
+  const table = new UITable();
+  table.showSeparators = true;
+  let open = true, busy = false, status = '';
+
+  async function perform(operation) {
+    if (busy || !open) return;
+    busy = true;
+    status = '';
+    let failure = tr('Could not finish. Try again.', '操作未完成，请重试。');
+    try {
+      const action = await operation();
+      if (action) {
+        commitAction(cache, action);
+        failure = tr('Saved locally. Sync pending.', '已保存在本机，待同步。');
+        status = tr('Saved locally. Syncing…', '已保存至本机，正在同步…');
+        render();
+        const result = await syncWithCloud(cache);
+        status = result.ok || result.reason === 'not_signed_in' ? '' : failure;
+      }
+    } catch {
+      status = failure;
+    } finally {
+      busy = false;
+      render();
+    }
+  }
+
+  async function addTask() {
+    const form = new Alert();
+    form.title = tr('New task for today', '新建今日任务');
+    form.addTextField(tr('Task title', '任务标题'));
+    form.addAction(tr('Add', '添加'));
+    form.addCancelAction(tr('Cancel', '取消'));
+    if ((await form.presentAlert()) !== 0) return;
+    const title = form.textFieldValue(0).trim();
+    if (title) return { type: 'save', item: { title } };
+    status = tr('Enter a task title.', '请输入任务标题。');
+  }
+
+  function render(reload = true) {
+    if (!open) return;
+    const today = todayStr();
+    const tasks = activeItems(cache).filter(i => i.type === 'task' && i.startDate <= today && today <= i.endDate);
+    table.removeAllRows();
+    const heading = new UITableRow();
+    heading.height = 60;
+    const hint = tasks.length ? tr('Today · List view', '今天 · 列表模式') : tr('No plans today', '今天暂无安排');
+    heading.addText('Momentum · ' + today, status || hint);
+    table.addRow(heading);
+    const controls = new UITableRow();
+    controls.addButton(tr('+ Task', '＋ 任务')).onTap = () => perform(addTask);
+    controls.addButton(tr('Account', '账号')).onTap = () => perform(async () => { await showAuthFlow(cache); });
+    table.addRow(controls);
+    for (const task of tasks) {
+      const row = new UITableRow();
+      row.addText((task.done ? '✓  ' : '○  ') + task.title);
+      row.dismissOnSelect = false;
+      row.onSelect = () => perform(() => ({ type: 'toggle', id: task.id }));
+      table.addRow(row);
+    }
+    if (reload) table.reload();
+  }
+
+  render(false);
+  try { await table.present(false); } finally { open = false; }
+}
+
+// Never present an empty or inert WebView. Retry a blocked inline bootstrap once
+// through Scriptable's own JS bridge, then use the native list if it isn't ready.
+async function prepareCalendar(initial) {
   const view = new WebView();
-  const route = args.queryParameters || {};
-  const initial = { ...pageState(cache), colors: COLOR_HEX, route };
   await view.loadHTML(calendarHTML(initial));
+  const ready = `window.momentumReady === true &&
+    typeof window.nextAction === 'function' && typeof window.receive === 'function' &&
+    document.querySelectorAll('#app [data-cell]').length === 7 && !!document.getElementById('agenda')`;
+  if (await view.evaluateJavaScript(ready, false)) return view;
+  const retry = `if (!window.nextAction) { ${calendarScript(initial)} }\n${ready}`;
+  return await view.evaluateJavaScript(retry, false) ? view : null;
+}
+
+async function runInteractiveApp(cache, { action, id }) {
+  let timer, view;
+  try {
+    const initial = { ...pageState(cache), colors: COLOR_HEX, route: { action, id } };
+    const deadline = new Promise(resolve => {
+      timer = Timer.schedule(5000, false, () => resolve(null));
+    });
+    view = await Promise.race([prepareCalendar(initial), deadline]);
+  } catch {
+    // Scriptable may fail to create, load or evaluate a WebView.
+  } finally {
+    if (timer) timer.invalidate();
+  }
+  if (!view) return runNativeList(cache);
+
+  let dismissed = false;
+  const closed = view.present(false).then(() => { dismissed = true; return null; });
+  // Show the local week immediately. The page queues the first action during sync.
+  if (getCreds().token) {
+    const sync = await syncWithCloud(cache, 4);
+    if (dismissed) return;
+    if (sync.ok) {
+      const update = { type: 'sync', items: activeItems(cache) };
+      await view.evaluateJavaScript(`window.receive(${pageJSON(update)})`, false);
+    }
+  }
   // Wait for user input or dismissal without polling or reloading the page.
-  const closed = view.present(true).then(() => null);
   while (true) {
     const action = await Promise.race([closed, view.evaluateJavaScript('window.nextAction(completion)', true)]);
     if (!action) break;
@@ -1074,10 +1222,7 @@ async function runInteractiveApp(cache) {
       else if (action.type === 'preview') await previewWidget(cache, action.family);
       else {
         // Commit locally before acknowledging the edit or attempting a network request.
-        const next = { ...cache, items: cache.items.map(item => ({ ...item })) };
-        applyChange(next, action);
-        saveCache(next);
-        cache.items = next.items;
+        commitAction(cache, action);
         changed = true;
       }
     } catch (err) {
@@ -1094,13 +1239,16 @@ async function runInteractiveApp(cache) {
 
 async function main() {
   const cache = loadCache();
-  await syncWithCloud(cache);
   if (config.runsInWidget) {
+    await syncWithCloud(cache);
     Script.setWidget(buildWidget(cache));
   } else {
     const route = args.queryParameters || {};
-    if (route.action === 'preview') await previewWidget(cache, route.family || 'medium');
-    else await runInteractiveApp(cache);
+    if (route.action === 'preview') {
+      await syncWithCloud(cache);
+      await previewWidget(cache, route.family || 'medium');
+    } else if (route.action === 'list') await runNativeList(cache);
+    else await runInteractiveApp(cache, route);
   }
   Script.complete();
 }

@@ -8,6 +8,10 @@ Run Momentum right on your iPhone/iPad via [Scriptable](https://scriptable.app/)
 2. Save the file under **On My iPhone** or **On My iPad**. In **Files**, select **Share** → **Scriptable** and confirm the import.
 3. [Run Momentum](https://open.scriptable.app/run/Momentum) or tap the script in Scriptable. Use it offline or sign in from the account icon. You can use your email and password or paste a token from the Mac app or `momentum auth token`.
 
+**Blank screen on launch?** Reimport the latest package and run the updated script. It reuses your local tasks. If the calendar cannot start, Momentum opens [today’s native list](https://open.scriptable.app/run/Momentum?action=list) so you can add and complete tasks.
+
+**启动白屏？** 重新导入最新版，运行新脚本。本机任务会保留。日历加载失败时会自动打开[今日列表](https://open.scriptable.app/run/Momentum?action=list)。
+
 **Upgrading from the original JS?** Sync any pending changes in the old script first. This version keeps the local `momentum_cache.json` and leaves the separate iCloud cache untouched. Changes saved only to the iCloud file do not transfer automatically. Sign in with the same Momentum account to retrieve synced tasks.
 
 ## Language
@@ -43,6 +47,7 @@ If an iCloud prompt appears before you run the script, you can skip the file imp
 | [New blank script](https://open.scriptable.app/add) | `scriptable:///add` |
 | [Edit Momentum](https://open.scriptable.app/open/Momentum) | `scriptable:///open/Momentum` |
 | [Run Momentum](https://open.scriptable.app/run/Momentum) | `scriptable:///run/Momentum` |
+| [Today’s list without WebView](https://open.scriptable.app/run/Momentum?action=list) | `scriptable:///run/Momentum?action=list` |
 | [New task](https://open.scriptable.app/run/Momentum?action=new) | `scriptable:///run/Momentum?action=new` |
 | [Widget picker](https://open.scriptable.app/run/Momentum?action=widgets) | `scriptable:///run/Momentum?action=widgets` |
 

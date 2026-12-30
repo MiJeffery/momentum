@@ -16,17 +16,34 @@ function localCache(...items) {
   return new Map([[cachePath, JSON.stringify({ lastSyncedAt: 0, items })]]);
 }
 
+function createPage() {
+  const elements = {
+    app: {}, agenda: {}, notice: {}, content: {}, checks: {}, name: { focus() {} },
+    sheet: { open: false, close() { this.open = false; }, showModal() { this.open = true; } }
+  };
+  const handlers = {};
+  return vm.createContext({
+    elements, handlers, window: { scrollTo() {} }, setTimeout() {}, clearTimeout() {},
+    document: {
+      documentElement: {},
+      querySelectorAll: () => elements.app.innerHTML.match(/data-cell="/g) || [],
+      getElementById: id => elements[id],
+      addEventListener: (key, fn) => { handlers[key] = fn; }
+    }
+  });
+}
+
 // Each run has a fresh Scriptable environment. Only the in-memory files can persist.
 async function run({
   files = new Map(), signedIn = false, offline = false, missingDirectory = false,
   family, name = 'Momentum', language = 'en', actions = [], queryParameters = {},
-  preferences = new Map(), choices = []
+  preferences = new Map(), choices = [], webFailure, onTable, remoteItems = [{ ...task }]
 } = {}) {
   const requests = [];
   const labels = [];
   const links = [];
   const cloudCalls = [];
-  const result = { requests, labels, links, bars: [], previews: [], replies: [], completed: 0 };
+  const result = { requests, labels, links, bars: [], previews: [], replies: [], events: [], completed: 0 };
   function unavailable(method) {
     cloudCalls.push(method);
     throw new Error(`iCloud unavailable: ${method}`);
@@ -63,31 +80,69 @@ async function run({
     addAction() {}
     addDestructiveAction() {}
     addCancelAction() {}
+    addTextField() {}
+    textFieldValue() { return 'New local task'; }
+    async presentAlert() { return choices.shift() ?? -1; }
     async presentSheet() { return choices.shift() ?? -1; }
+  }
+  const Timer = {
+    schedule(ms, repeats, callback) {
+      result.timeout = ms;
+      if (webFailure === 'hang') queueMicrotask(callback);
+      return { invalidate() { result.timerCleared = true; } };
+    }
+  };
+  class UITableRow {
+    buttons = [];
+    addButton(label) {
+      const button = { label };
+      this.buttons.push(button);
+      return button;
+    }
+    addText(title, subtitle) { Object.assign(this, { title, subtitle }); }
+  }
+  class UITable {
+    removeAllRows() { this.rows = []; }
+    addRow(row) { this.rows.push(row); }
+    reload() {}
+    async present() {
+      result.events.push('list');
+      result.table = this;
+      if (onTable) await onTable(this);
+    }
   }
   class Request {
     constructor(url) { this.url = url; }
     set headers(value) { this._headers = { ...value }; }
     get headers() { return { ...this._headers }; }
     async loadJSON() {
+      result.events.push('request');
       requests.push(this);
       if (offline) throw new Error('offline');
       this.response = { statusCode: 200 };
-      return { serverTime: 15, items: [{ ...task }] };
+      return { serverTime: 15, items: remoteItems };
     }
   }
   // Exercise the native side of the WebView bridge without a browser or external data.
   const queue = [...actions];
   class WebView {
     async loadHTML(html) {
+      result.events.push('load');
+      if (webFailure === 'hang') return new Promise(() => {});
+      if (webFailure === 'load') throw new Error('WebKit failed');
       assert.ok(!family, 'Widgets must not present a WebView');
       assert.ok(!html.includes('mock-token'));
       const scripts = [...html.matchAll(/<script\b[^>]*>([\s\S]*?)<\/script>/gi)];
       assert.equal(scripts.length, 1);
-      new vm.Script(scripts[0][1], { filename: 'Momentum WebView' });
       result.html = html;
+      this.page = createPage();
+      if (!webFailure) vm.runInContext(scripts[0][1], this.page);
     }
-    present() { return new Promise(resolve => { this.close = resolve; }); }
+    present() {
+      result.events.push('present');
+      assert.ok(this.page.window.momentumReady);
+      return new Promise(resolve => { this.close = resolve; });
+    }
     async evaluateJavaScript(code, useCallback) {
       if (useCallback) {
         assert.match(code, /nextAction/);
@@ -96,7 +151,11 @@ async function run({
         return null;
       }
       assert.ok(!code.includes('mock-token'));
-      vm.runInNewContext(code, { window: { receive: update => result.replies.push(update) } });
+      if (webFailure === 'blank') return false;
+      if (code.startsWith('window.receive(')) {
+        vm.runInNewContext(code, { window: { receive: update => result.replies.push(update) } });
+      }
+      return vm.runInContext(code, this.page);
     }
   }
   class Stack {
@@ -152,7 +211,7 @@ async function run({
   };
   const URLScheme = { forRunningScript: () => `scriptable:///run?scriptName=${encodeURIComponent(name)}` };
   await script.runInNewContext({
-    FileManager, Keychain, Request, Alert, Color, Font, WebView, ListWidget, Script, URLScheme,
+    FileManager, Keychain, Request, Alert, Timer, UITable, UITableRow, Color, Font, WebView, ListWidget, Script, URLScheme,
     DrawContext, Path, Rect, Size: class {}, Point: class {},
     Device: { language: () => language },
     args: { queryParameters },
@@ -165,8 +224,13 @@ async function run({
     assert.equal(result.widget.url, URLScheme.forRunningScript());
   } else if (queryParameters.action === 'preview') {
     assert.equal(result.html, undefined);
+  } else if (['load', 'hang', 'blank'].includes(webFailure) || queryParameters.action === 'list') {
+    assert.ok(result.table);
+    assert.ok(!result.events.includes('present'));
   } else {
     assert.ok(result.html);
+    assert.ok(result.events.includes('present'));
+    assert.ok(result.timerCleared);
     assert.equal(queue.length, 0);
   }
   return result;
@@ -175,6 +239,79 @@ async function run({
 test('startup avoids iCloud whether the manager or its directory is unavailable', async () => {
   await run();
   await run({ missingDirectory: true });
+});
+
+test('first paint contains the full local week even before WebKit runs the script', async () => {
+  const files = localCache({ ...task, title: 'Local </script><script>bad()</script>' });
+  const { html, events, replies, requests } = await run({ signedIn: true, files });
+  const markup = html.split('<script>')[0];
+  assert.equal(markup.match(/data-cell="/g).length, 7);
+  assert.match(markup, /Local &lt;\/script&gt;/);
+  assert.match(markup, /id="agenda"/);
+  assert.deepEqual(events, ['load', 'present', 'request']);
+  assert.equal(requests[0].timeoutInterval, 4);
+  assert.equal(replies[0].type, 'sync');
+  assert.equal(replies[0].items[0].title, task.title);
+});
+
+test('incomplete cached and synced records cannot blank the calendar or destroy the original data', async () => {
+  const legacy = { id: 'legacy', type: 'task', title: 'Legacy', startDate: '2000-01-01', content: {} };
+  const files = localCache(null, legacy, { ...task, content: {} });
+  const before = files.get(cachePath);
+  const { html } = await run({ files });
+  assert.ok(html.split('<script>')[0].includes(task.title));
+  assert.equal(files.get(cachePath), before);
+  const { replies } = await run({ files, signedIn: true, remoteItems: [null, { ...legacy, id: 'synced' }] });
+  for (const id of ['legacy', 'synced']) {
+    const item = replies[0].items.find(i => i.id === id);
+    assert.equal(item.endDate, legacy.startDate);
+    assert.equal(item.content, '');
+  }
+  const stored = JSON.parse(files.get(cachePath)).items;
+  assert.deepEqual(stored.find(i => i?.id === legacy.id), legacy);
+  assert.ok(stored.includes(null));
+});
+
+test('blocked inline script is restarted via the native JS bridge before presentation', async () => {
+  const { events } = await run({ webFailure: 'inline' });
+  assert.deepEqual(events, ['load', 'present']);
+});
+
+test('an item linked from a widget can arrive after the first paint', async () => {
+  const { html, replies } = await run({
+    signedIn: true, queryParameters: { action: 'item', id: task.id, token: 'mock-token' }
+  });
+  const page = createPage();
+  vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], page);
+  assert.equal(page.elements.sheet.open, false);
+  page.window.receive(replies[0]);
+  assert.equal(page.elements.sheet.open, true);
+  assert.ok(page.elements.sheet.innerHTML.includes(task.title));
+});
+
+test('broken, unresponsive or empty WebViews fall back to native tasks', async () => {
+  for (const webFailure of ['load', 'hang', 'blank']) {
+    const result = await run({ webFailure, files: localCache(task), language: 'zh' });
+    assert.deepEqual(result.events, ['load', 'list']);
+    assert.equal(result.timeout, 5000);
+    assert.ok(result.timerCleared);
+    assert.ok(result.table.rows[2].title.includes(task.title));
+  }
+});
+
+test('direct list mode skips WebKit and can complete and add tasks offline', async () => {
+  const files = localCache(task);
+  const { events } = await run({
+    files, choices: [0], queryParameters: { action: 'list' },
+    async onTable(table) {
+      await table.rows[2].onSelect();
+      await table.rows[1].buttons[0].onTap();
+    }
+  });
+  assert.deepEqual(events, ['list']);
+  const items = JSON.parse(files.get(cachePath)).items;
+  assert.equal(items[0].title, 'New local task');
+  assert.equal(items[1].done, true);
 });
 
 test('language overrides persist for the app and widgets, with a system reset', async () => {
@@ -189,7 +326,7 @@ test('language overrides persist for the app and widgets, with a system reset', 
     assert.ok(widget.labels.includes('今天暂无安排'));
   }
   const en = await run({ preferences, signedIn: true, language: 'zh-Hans', actions: [account], choices: [1, 2] });
-  assert.equal(en.replies[0].zh, false);
+  assert.equal(en.replies.at(-1).zh, false);
   const reset = await run({ preferences, language: 'zh-Hans', actions: [account], choices: [4, 0] });
   assert.equal(reset.replies[0].zh, true);
   assert.match((await run({ preferences, language: 'fr' })).html, /<html lang="en">/);
@@ -332,19 +469,9 @@ test('damaged caches move to a single backup before the next successful sync', a
 // Execute the actual embedded calendar with just the DOM surface used by this flow.
 test('the week grid selects on one tap and drafts one single-day task on a second tap', async () => {
   const { html } = await run();
-  const elements = {
-    app: {}, agenda: {}, content: {}, checks: {}, name: { focus() {} },
-    sheet: { open: false, close() { this.open = false; }, showModal() { this.open = true; } }
-  };
-  const handlers = {};
-  const page = {
-    window: { scrollTo() {} },
-    document: {
-      getElementById: id => elements[id],
-      addEventListener: (key, fn) => { handlers[key] = fn; }
-    }
-  };
-  vm.runInNewContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], page);
+  const page = createPage();
+  const { elements, handlers } = page;
+  vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], page);
   const tap = dataset => handlers.click({ target: { closest: () => ({ dataset }) }, clientX: 50, clientY: 100 });
   const cells = [...elements.app.innerHTML.matchAll(/data-cell="([0-9-]+)"/g)].map(match => match[1]);
   assert.equal(cells.length, 7);
@@ -353,6 +480,10 @@ test('the week grid selects on one tap and drafts one single-day task on a secon
   assert.equal(elements.sheet.open, false);
   tap({ cell: cells[4] });
   assert.equal(elements.sheet.open, true);
+  elements.name.value = 'Unsaved';
+  page.window.receive({ type: 'sync', items: [task] });
+  assert.equal(elements.sheet.open, true);
+  assert.equal(elements.name.value, 'Unsaved');
   for (const field of ['start', 'end']) {
     assert.ok(elements.sheet.innerHTML.includes(`id="${field}" type="date" value="${cells[4]}"`));
   }

@@ -88,9 +88,11 @@ jobs:
             const notes = [
               `[iOS · Scriptable](${base}/Momentum-iOS.scriptable) · [Mac · Apple Silicon](${base}/Momentum-v${VERSION}-macOS-arm64.dmg)`,
               "",
-              "周视图双击空白格即可新建任务。iOS 支持三种小组件，点头像 → 语言可切换中英文。",
+              "修复旧任务缺少日期导致的启动白屏。请在 Scriptable 里重新导入新版，本机任务会保留。",
               "",
-              "Double-click an empty day in Week to create a task. On iOS, preview three widget sizes and switch languages under Account → Language.",
+              "Fixed a blank calendar on launch with incomplete task dates. Reimport the iOS package in Scriptable. Your local tasks stay on the device.",
+              "",
+              "[打开今日列表 · Open today’s list](https://open.scriptable.app/run/Momentum?action=list)",
               "",
               "macOS 14+ · Ad-hoc signed. CLI requires Node.js 18+.",
               "",
