@@ -1,0 +1,13 @@
+# macOS & SwiftPM
+.DS_Store
+MomentumMac/.build/
+MomentumMac/build/
+*.xcodeproj/xcuserdata/
+*.sqlite
+*.sqlite-shm
+*.sqlite-wal
+
+# Node & local env
+node_modules/
+.env
+.env.*

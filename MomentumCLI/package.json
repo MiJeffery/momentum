@@ -1,0 +1,16 @@
+{
+  "name": "momentum-cli",
+  "version": "1.0.0",
+  "description": "English CLI for Momentum tasks and notes — built for humans and AI agents (Dots, Codex, Claude, etc.)",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "momentum": "./bin/momentum.mjs"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "scripts": {
+    "test": "node --test test/cli.test.mjs"
+  }
+}

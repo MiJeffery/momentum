@@ -1,0 +1,55 @@
+# Momentum
+
+A silky-smooth, local-first task & note workspace across **macOS**, **iOS (Scriptable)**, and **CLI (for humans & AI Agents)**.
+
+One simple mental model everywhere: **just a task (with a date span & color) + one Typora-style live Markdown record box** for stages (`##`), checklists (`[ ]`), and quick notes.
+
+## Clients
+
+| Client | Directory | Highlights |
+| --- | --- | --- |
+| **macOS Native App** | [`MomentumMac/`](./MomentumMac) | Native SwiftUI + `NSTextView` Typora live Markdown editor, continuous infinite-scrolling month calendar, connected multi-day color bars, drag-to-move/resize/reorder, single-click whole task & double-click day section, English/Chinese live switch, background auto-sync & GitHub OAuth |
+| **iOS Scriptable** | [`MomentumIOS/`](./MomentumIOS) | Home Screen Widgets (Small/Medium/Large) + interactive iOS task/checklist/note UI via [Scriptable](https://scriptable.app/), offline iCloud/local cache & delta sync |
+| **Agent & Terminal CLI** | [`MomentumCLI/`](./MomentumCLI) | Zero-dependency English Node.js CLI with `--json` on every command — designed for terminal workflows and AI Agents (Dots, Codex, Claude, etc.) |
+
+---
+
+## Quick Start
+
+### 1. macOS Client
+Requires macOS 14+ and Swift Command Line Tools (no full Xcode IDE required):
+
+```bash
+bash MomentumMac/scripts/build-app.sh
+open MomentumMac/build/Momentum.app
+```
+
+- Click **Sign In** in the top-right corner → **Continue with GitHub** (or Email/Password) to enable live background sync.
+- Click **Copy Token** in the Account popover to reuse your session token in iOS Scriptable or the CLI.
+
+### 2. iOS (Scriptable)
+See [`MomentumIOS/README.md`](./MomentumIOS/README.md).
+1. Copy [`MomentumIOS/Momentum.js`](./MomentumIOS/Momentum.js) into the iOS **Scriptable** app.
+2. Run it and sign in (via Email/Password or **Paste Token** from the Mac app / CLI).
+3. Add a Scriptable Home Screen Widget and choose `Momentum`.
+
+### 3. CLI (for Humans & AI Agents)
+See [`MomentumCLI/README.md`](./MomentumCLI/README.md).
+
+```bash
+cd MomentumCLI
+npm link
+
+# Authenticate (or export MOMENTUM_TOKEN for headless agents)
+momentum auth login --token <your-jwt-token>
+
+# Agent-friendly JSON queries & mutations
+momentum list --today --pending --json
+momentum add "Ship release" --start 2026-12-30 --end 2027-01-02 --content "[ ] Write notes\n[ ] Publish" --json
+momentum check "Ship release" 1 --json
+momentum update "Ship release" --append "Deployed cleanly" --json
+```
+
+## License
+
+MIT
