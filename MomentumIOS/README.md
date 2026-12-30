@@ -4,11 +4,17 @@ Run Momentum right on your iPhone/iPad via [Scriptable](https://scriptable.app/)
 
 ## Install on iPhone or iPad
 
-1. Install [Scriptable](https://scriptable.app/) and [download the calendar and widgets from main](https://github.com/MiJeffery/momentum/raw/refs/heads/main/MomentumIOS/Momentum.scriptable).
+1. Install [Scriptable](https://scriptable.app/) and [download the latest iOS package](https://github.com/MiJeffery/momentum/releases/latest/download/Momentum-iOS.scriptable).
 2. Save the file under **On My iPhone** or **On My iPad**. In **Files**, select **Share** → **Scriptable** and confirm the import.
 3. [Run Momentum](https://open.scriptable.app/run/Momentum) or tap the script in Scriptable. Use it offline or sign in from the account icon. You can use your email and password or paste a token from the Mac app or `momentum auth token`.
 
 **Upgrading from the original JS?** Sync any pending changes in the old script first. This version keeps the local `momentum_cache.json` and leaves the separate iCloud cache untouched. Changes saved only to the iCloud file do not transfer automatically. Sign in with the same Momentum account to retrieve synced tasks.
+
+## Language
+
+Tap the account icon → **Language** → **System**, **简体中文** or **English**. No sign-in is required. Widgets use the same choice on their next refresh.
+
+右上角头像 → **语言** → **跟随系统**、**简体中文**或 **English**。小组件下次刷新时生效。
 
 ## Home Screen widgets
 

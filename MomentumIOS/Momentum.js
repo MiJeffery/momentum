@@ -175,8 +175,27 @@ async function syncWithCloud(cache) {
   }
 }
 
-const chinese = Device.language().toLowerCase().startsWith('zh');
+const languageKey = 'momentum_ui_language';
+const systemChinese = Device.language().toLowerCase().startsWith('zh');
+const useChinese = choice => choice === 'zh' || (choice !== 'en' && systemChinese);
+let language = Keychain.contains(languageKey) ? Keychain.get(languageKey) : 'system';
+let chinese = useChinese(language);
 const tr = (en, zh) => chinese ? zh : en;
+
+async function chooseLanguage() {
+  const sheet = new Alert();
+  sheet.title = tr('Language', '语言');
+  const options = ['system', 'zh', 'en'];
+  [tr('System', '跟随系统'), '简体中文', 'English'].forEach((label, i) => {
+    sheet.addAction((language === options[i] ? '✓ ' : '') + label);
+  });
+  sheet.addCancelAction(tr('Cancel', '取消'));
+  const next = options[await sheet.presentSheet()];
+  if (!next) return;
+  Keychain.set(languageKey, next);
+  language = next;
+  chinese = useChinese(next);
+}
 
 function runURL(parameters = {}) {
   const base = URLScheme.forRunningScript();
@@ -417,6 +436,7 @@ async function showAuthFlow(cache) {
 
   if (creds.token) {
     sheet.addAction(tr('Sync Now', '立即同步'));
+    sheet.addAction(tr('Language', '语言'));
     sheet.addDestructiveAction(tr('Sign Out', '退出登录'));
     sheet.addCancelAction(tr('Cancel', '取消'));
     const idx = await sheet.presentSheet();
@@ -428,15 +448,18 @@ async function showAuthFlow(cache) {
       a.addAction(tr('OK', '好'));
       await a.present();
     } else if (idx === 1) {
+      await chooseLanguage();
+    } else if (idx === 2) {
       clearCreds();
     }
     return;
   }
 
-  sheet.addAction(tr('Sign In (Email & Password)', '邮箱密码登录'));
-  sheet.addAction(tr('Sign Up (Email & Password)', '注册账号'));
-  sheet.addAction(tr('Paste Token (from GitHub / CLI)', '粘贴 Mac 或 CLI 令牌'));
-  sheet.addAction(tr('Change Server URL', '修改服务器地址'));
+  sheet.addAction(tr('Sign In', '登录'));
+  sheet.addAction(tr('Sign Up', '注册'));
+  sheet.addAction(tr('Paste Token', '粘贴令牌'));
+  sheet.addAction(tr('Server', '服务器'));
+  sheet.addAction(tr('Language', '语言'));
   sheet.addCancelAction(tr('Cancel', '取消'));
   const choice = await sheet.presentSheet();
 
@@ -504,6 +527,8 @@ async function showAuthFlow(cache) {
       const nextUrl = form.textFieldValue(0).trim() || DEFAULT_SERVER;
       saveCreds({ server: nextUrl });
     }
+  } else if (choice === 4) {
+    await chooseLanguage();
   }
 }
 
@@ -580,8 +605,8 @@ h1{font-size:23px;letter-spacing:-.7px;font-weight:690;line-height:1.2}
 .section{margin:21px 0 11px;gap:8px}
 h2{font-size:18px;letter-spacing:-.35px;font-weight:660}
 .count{font-size:13px;color:var(--muted);font-weight:540}
-.new{font-size:14px;min-height:34px;background:#2973f0;color:white;border-radius:20px;padding:0 13px;margin-left:auto}
-.new svg{width:16px}.row{min-height:67px;padding:0 13px 0 0}
+.new{width:36px;height:36px;background:#2973f0;color:white;border-radius:50%;margin-left:auto}
+.new svg{width:22px}.row{min-height:56px;padding:0 13px 0 0}
 .row+.row{border-top:1px solid var(--line)}
 .toggle{width:48px;flex-shrink:0;min-height:52px;color:var(--tone)}
 .toggle i,.checkline i{width:20px;height:20px;border-radius:50%;border:1.8px solid var(--tone);display:grid;place-items:center}
@@ -627,7 +652,8 @@ textarea{display:block;font-size:16px;line-height:1.5;min-height:120px;resize:ve
 .choices{display:flex;gap:9px;align-items:stretch;margin:14px 0 20px}
 .choices button{flex:1;flex-direction:column;text-align:center;font-size:13px;padding:12px 3px;border-radius:14px;color:var(--blue);background:var(--paper);border:1px solid var(--line);gap:8px}
 .choices svg{width:48px;height:40px}
-.guide{font-size:15px;line-height:1.6;margin:10px 0 20px;padding-left:24px}
+summary{color:var(--blue);cursor:pointer;padding:6px 0}
+.guide{font-size:14px;line-height:1.5;margin:10px 0 20px;padding-left:24px}
 .guide li{padding-left:3px;margin-bottom:10px}
 .guide li::marker{font-weight:600;color:var(--blue)}
 #notice{position:fixed;z-index:15;bottom:32px;left:50%;transform:translateX(-50%);background:var(--ink);color:var(--paper);padding:10px 16px;border-radius:12px;max-width:90%;width:max-content}
@@ -641,7 +667,8 @@ textarea{display:block;font-size:16px;line-height:1.5;min-height:120px;resize:ve
 
 // Runs in the isolated local WebView. Text from tasks is never inserted as HTML.
 function calendarApp(state) {
-  const { today, colors, zh, route } = state;
+  const { today, colors, route } = state;
+  let zh = state.zh;
   const t = (en, cn) => zh ? cn : en;
   const byId = id => document.getElementById(id);
   const main = byId('app');
@@ -663,8 +690,7 @@ function calendarApp(state) {
   };
   const icon = key => `<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="${paths[key]}"/></svg>`;
   const mark = '<svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="8" fill="#2973f0"/><path d="M7 10h12M7 16h8M7 22h6M17 20l3 3 6-8" stroke="white" stroke-width="2.65" stroke-linecap="round" stroke-linejoin="round" fill="none"/></svg>';
-  const labels = { day:t('Day','日'), week:t('Week','周'), month:t('Month','月'), notes:t('Notes','笔记') };
-  const days = t('Mon Tue Wed Thu Fri Sat Sun'.split(' '), [...'一二三四五六日'].map(day => '周' + day));
+  let labels, days;
   const parse = date => new Date(date + 'T12:00:00');
   const stamp = d => [d.getFullYear(),String(d.getMonth()+1).padStart(2,'0'),String(d.getDate()).padStart(2,'0')].join('-');
   const plus = (date, n) => { const d = parse(date); d.setDate(d.getDate() + n); return stamp(d); };
@@ -712,6 +738,10 @@ function calendarApp(state) {
       return;
     }
     if (reply.type === 'preview') return;
+    if (typeof reply.zh === 'boolean' && zh !== reply.zh) {
+      zh = reply.zh;
+      document.documentElement.lang = zh ? 'zh-CN' : 'en';
+    }
     state.items = reply.items;
     state.signedIn = reply.signedIn;
     if (sheet.open) sheet.close();
@@ -775,14 +805,14 @@ function calendarApp(state) {
     const items = checklist(item.content);
     const count = items.filter(i => i.done).length;
     const first = (item.content || '').split('\n').find(l=>l.trim()&&!/^\s*(?:-\s*)?\[[ xX]\]/.test(l));
-    const subtitle = note ? (first || md(item.startDate)) : span(item);
+    const subtitle = note ? (first || md(item.startDate)) : all ? span(item) : '';
     const ratio = items.length ? `<span class="ratio"><svg viewBox="0 0 20 20" fill="none" stroke-width="2.5"><circle cx="10" cy="10" r="8" stroke="var(--line)"/><circle cx="10" cy="10" r="8" stroke="var(--tone)" pathLength="100" stroke-dasharray="${100*count/items.length} 100"/></svg>${count}/${items.length}</span>` : '';
     return `<div class="row" style="--tone:${tone(item)}">
       ${note?`<span class="toggle" style="display:grid;place-items:center">${icon('note')}</span>`:
         `<button class="toggle" data-toggle="${escape(item.id)}" aria-pressed="${!!item.done}" aria-label="${t('Complete','完成')} ${title(item)}"><i class="${item.done?'done':''}">${item.done?icon('check'):''}</i></button>`}
       <button class="detail" data-edit="${escape(item.id)}">
         <span class="title"><span class="cut${item.done?' finished':''}">${title(item)}</span>
-        <small>${note?'':icon('calendar')}<span class="cut">${escape(subtitle)}</span></small></span>
+        ${subtitle ? `<small>${note?'':icon('calendar')}<span class="cut">${escape(subtitle)}</span></small>` : ''}</span>
         ${ratio}${icon('next')}
       </button></div>`;
   }
@@ -792,19 +822,19 @@ function calendarApp(state) {
     const items = state.items.filter(item => (notes ? item.type==='note' : all ? item.type==='task' : taskOn(item,date)) &&
       (!query || (item.title+' '+item.content).toLowerCase().includes(query.toLowerCase())));
     items.sort((a,b)=>Number(a.done)-Number(b.done));
-    const heading = notes ? labels.notes : all ? t('All tasks','全部任务') : date===today ? t('Today','今日任务') : `${md(date)} · ${days[dow(date)]}`;
+    const heading = notes ? labels.notes : all ? t('All tasks','全部任务') : date===today ? t('Today','今天') : `${md(date)} · ${days[dow(date)]}`;
     const count = notes ? items.length : `${items.filter(i=>i.done).length}/${items.length}`;
     const empty = query ? t('No matches','没有匹配的记录') : notes ? t('No notes yet','还没有笔记') : all ? t('No tasks yet','还没有任务') : t('Nothing scheduled','这天暂无安排');
-    const hint = notes ? t('Tap New note to start writing.','轻点「新建笔记」开始记录') :
-      mode==='week' && !all ? t('Double-tap an empty column to add a task.','双点日历空白处，给那天添加任务') : t('Tap New task to add one.','轻点「新建任务」添加安排');
-    byId('agenda').innerHTML = `<div class="section"><h2>${heading}</h2><span class="count">${count}</span>
-      <button class="new" data-action="new">${icon('plus')}${notes?t('New note','新建笔记'):t('New task','新建任务')}</button></div>
+    byId('agenda').innerHTML = `<div class="section"><h2>${heading}</h2><span class="count">${items.length?count:''}</span>
+      <button class="new" data-action="new" aria-label="${notes?t('New note','新建笔记'):t('New task','新建任务')}">${icon('plus')}</button></div>
       <div class="panel">${items.length ? items.map(itemRow).join('') :
-        `<div class="empty">${icon(query?'search':notes?'note':'calendar')}<strong>${empty}</strong>${query?'':hint}</div>`}</div>
+        `<div class="empty">${icon(query?'search':notes?'note':'calendar')}<strong>${empty}</strong></div>`}</div>
       ${notes?'':`<button class="more" data-action="all">${icon(all?'calendar':'list')}${all?t('Back to calendar','返回日历'):t('All tasks','全部任务')}${icon('next')}</button>`}`;
   }
 
   function draw() {
+    labels = { day:t('Day','日'), week:t('Week','周'), month:t('Month','月'), notes:t('Notes','笔记') };
+    days = t('Mon Tue Wed Thu Fri Sat Sun'.split(' '), [...'一二三四五六日']);
     const first = monday(date);
     const label = mode==='week' ? `${md(first)} – ${md(plus(first,6))}` :
       mode==='month' ? (zh?`${date.slice(0,4)}年${monthName(date)}`:`${monthName(date)} ${date.slice(0,4)}`) : dayName(date);
@@ -832,10 +862,10 @@ function calendarApp(state) {
     }).join('');
     showSheet(`<div class="toolbar"><h2>${t('Widget previews','小组件预览')}</h2><button data-action="close">${t('Done','完成')}</button></div>
       <div class="choices">${examples}</div>
-      <h2>${t('Add to Home Screen','添加到主屏幕')}</h2>
-      <ol class="guide"><li>${t('Touch and hold an empty area on your Home Screen. Tap Edit, then Add Widget.','长按主屏幕空白处，轻点「编辑」→「添加小组件」。')}</li>
-      <li>${t('Search for Scriptable, choose a size and tap Add Widget.','搜索 Scriptable，选择尺寸并添加。')}</li>
-      <li>${t('Touch and hold the widget, tap Edit Widget, then choose Momentum under Script.','长按小组件，轻点「编辑小组件」，在 Script 中选取 Momentum。')}</li></ol>`);
+      <details><summary>${t('Add to Home Screen','如何添加到主屏幕')}</summary>
+      <ol class="guide"><li>${t('Hold the Home Screen → Edit → Add Widget.','长按主屏幕 → 编辑 → 添加小组件。')}</li>
+      <li>${t('Add Scriptable in your preferred size.','选择 Scriptable 和尺寸。')}</li>
+      <li>${t('Hold the widget → Edit Widget → Script → Momentum.','长按小组件 → 编辑小组件 → Script → Momentum。')}</li></ol></details>`);
   }
 
   let draft;
@@ -982,7 +1012,7 @@ function pageJSON(value) {
 }
 
 function pageState(cache) {
-  return { items: activeItems(cache), today: todayStr(), signedIn: !!getCreds().token };
+  return { items: activeItems(cache), today: todayStr(), signedIn: !!getCreds().token, zh: chinese };
 }
 
 function applyChange(cache, action) {
@@ -1030,7 +1060,7 @@ async function previewWidget(cache, family) {
 async function runInteractiveApp(cache) {
   const view = new WebView();
   const route = args.queryParameters || {};
-  const initial = { ...pageState(cache), zh: chinese, colors: COLOR_HEX, route };
+  const initial = { ...pageState(cache), colors: COLOR_HEX, route };
   await view.loadHTML(calendarHTML(initial));
   // Wait for user input or dismissal without polling or reloading the page.
   const closed = view.present(true).then(() => null);

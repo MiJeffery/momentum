@@ -31,19 +31,19 @@ open MomentumMac/build/Momentum.app
 - In **Week**, double-click an empty column to create a task for that date and type its title. Drag across columns to create a multi-day task.
 
 ### 2. iOS (Scriptable)
-1. Install [Scriptable](https://scriptable.app/) and [download Momentum for iOS](https://github.com/MiJeffery/momentum/raw/refs/heads/main/MomentumIOS/Momentum.scriptable).
+1. Install [Scriptable](https://scriptable.app/) and [download Momentum for iOS](https://github.com/MiJeffery/momentum/releases/latest/download/Momentum-iOS.scriptable).
 2. In **Files**, share the downloaded `.scriptable` file with **Scriptable** and confirm the import.
-3. [Run Momentum](https://open.scriptable.app/run/Momentum). Tap **Widgets** to preview the three sizes or open the account menu to sync. See the [widget setup guide](./MomentumIOS/README.md#home-screen-widgets).
+3. [Run Momentum](https://open.scriptable.app/run/Momentum). Tap **Widgets** to preview all sizes. Use **Account → Language** for English, Simplified Chinese or the system default. See the [widget setup guide](./MomentumIOS/README.md#home-screen-widgets).
 
 If you see an iCloud prompt during import, follow the [manual setup instructions](./MomentumIOS/README.md#manual-setup).
 
 ### 3. CLI (for Humans & AI Agents)
 See [`MomentumCLI/README.md`](./MomentumCLI/README.md).
 
-Install from the [release page](https://github.com/MiJeffery/momentum/releases/latest) with Node.js 18+. For example, to install v1.0.0:
+Install from the [release page](https://github.com/MiJeffery/momentum/releases/latest) with Node.js 18+. For example, to install v1.0.1:
 
 ```bash
-npm install -g https://github.com/MiJeffery/momentum/releases/download/v1.0.0/momentum-cli-v1.0.0.tgz
+npm install -g https://github.com/MiJeffery/momentum/releases/download/v1.0.1/momentum-cli-v1.0.1.tgz
 ```
 
 Or link from source:

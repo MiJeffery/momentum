@@ -19,7 +19,8 @@ function localCache(...items) {
 // Each run has a fresh Scriptable environment. Only the in-memory files can persist.
 async function run({
   files = new Map(), signedIn = false, offline = false, missingDirectory = false,
-  family, name = 'Momentum', language = 'en', actions = [], queryParameters = {}
+  family, name = 'Momentum', language = 'en', actions = [], queryParameters = {},
+  preferences = new Map(), choices = []
 } = {}) {
   const requests = [];
   const labels = [];
@@ -53,7 +54,17 @@ async function run({
     }
   };
   const keys = new Map(signedIn ? [['momentum_jwt_token', 'mock-token']] : []);
-  const Keychain = { contains: k => keys.has(k), get: k => keys.get(k) };
+  const Keychain = {
+    contains: k => keys.has(k) || preferences.has(k),
+    get: k => keys.get(k) ?? preferences.get(k),
+    set: (k, v) => preferences.set(k, v)
+  };
+  class Alert {
+    addAction() {}
+    addDestructiveAction() {}
+    addCancelAction() {}
+    async presentSheet() { return choices.shift() ?? -1; }
+  }
   class Request {
     constructor(url) { this.url = url; }
     set headers(value) { this._headers = { ...value }; }
@@ -141,7 +152,7 @@ async function run({
   };
   const URLScheme = { forRunningScript: () => `scriptable:///run?scriptName=${encodeURIComponent(name)}` };
   await script.runInNewContext({
-    FileManager, Keychain, Request, Color, Font, WebView, ListWidget, Script, URLScheme,
+    FileManager, Keychain, Request, Alert, Color, Font, WebView, ListWidget, Script, URLScheme,
     DrawContext, Path, Rect, Size: class {}, Point: class {},
     Device: { language: () => language },
     args: { queryParameters },
@@ -164,6 +175,24 @@ async function run({
 test('startup avoids iCloud whether the manager or its directory is unavailable', async () => {
   await run();
   await run({ missingDirectory: true });
+});
+
+test('language overrides persist for the app and widgets, with a system reset', async () => {
+  const preferences = new Map();
+  const account = { type: 'account' };
+  const app = await run({ preferences, actions: [account], choices: [4, 1] });
+  assert.match(app.html, /<html lang="en">/);
+  assert.equal(app.replies[0].zh, true);
+  assert.match((await run({ preferences })).html, /<html lang="zh-CN">/);
+  for (const family of families) {
+    const widget = await run({ preferences, family });
+    assert.ok(widget.labels.includes('今天暂无安排'));
+  }
+  const en = await run({ preferences, signedIn: true, language: 'zh-Hans', actions: [account], choices: [1, 2] });
+  assert.equal(en.replies[0].zh, false);
+  const reset = await run({ preferences, language: 'zh-Hans', actions: [account], choices: [4, 0] });
+  assert.equal(reset.replies[0].zh, true);
+  assert.match((await run({ preferences, language: 'fr' })).html, /<html lang="en">/);
 });
 
 test('signed-out tasks persist locally across launches without network requests', async () => {
