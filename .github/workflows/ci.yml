@@ -1,0 +1,30 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test-cli-and-ios:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Check iOS Scriptable syntax
+        run: node --check MomentumIOS/Momentum.js
+      - name: Run Momentum CLI tests
+        working-directory: MomentumCLI
+        run: npm test
+
+  build-macos:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile and sign Momentum.app
+        run: bash MomentumMac/scripts/build-app.sh
+      - name: Verify code signature
+        run: codesign --verify --deep --strict MomentumMac/build/Momentum.app

@@ -17,10 +17,12 @@ One simple mental model everywhere: **just a task (with a date span & color) + o
 ## Quick Start
 
 ### 1. macOS Client
-Requires macOS 14+ and Swift Command Line Tools (no full Xcode IDE required):
+Download the latest **`.dmg`** installer from [GitHub Releases](https://github.com/MiJeffery/momentum/releases), open it, and drag **Momentum** into **Applications**.
+
+Or build locally (requires macOS 14+ and Swift Command Line Tools, no full Xcode IDE required):
 
 ```bash
-bash MomentumMac/scripts/build-app.sh
+bash MomentumMac/scripts/build-dmg.sh
 open MomentumMac/build/Momentum.app
 ```
 
@@ -29,16 +31,24 @@ open MomentumMac/build/Momentum.app
 
 ### 2. iOS (Scriptable)
 See [`MomentumIOS/README.md`](./MomentumIOS/README.md).
-1. Copy [`MomentumIOS/Momentum.js`](./MomentumIOS/Momentum.js) into the iOS **Scriptable** app.
+1. Download `Momentum-iOS-Scriptable.js` from [Releases](https://github.com/MiJeffery/momentum/releases) (or copy [`MomentumIOS/Momentum.js`](./MomentumIOS/Momentum.js)) into the iOS **Scriptable** app.
 2. Run it and sign in (via Email/Password or **Paste Token** from the Mac app / CLI).
 3. Add a Scriptable Home Screen Widget and choose `Momentum`.
 
 ### 3. CLI (for Humans & AI Agents)
 See [`MomentumCLI/README.md`](./MomentumCLI/README.md).
 
+Install directly from the latest Release (Node.js 18+):
+
 ```bash
-cd MomentumCLI
-npm link
+npm install -g https://github.com/MiJeffery/momentum/releases/latest/download/momentum-cli-v1.0.0.tgz
+```
+
+Or link from source:
+
+```bash
+cd MomentumCLI && npm link
+```
 
 # Authenticate (or export MOMENTUM_TOKEN for headless agents)
 momentum auth login --token <your-jwt-token>
