@@ -36,14 +36,14 @@ function createPage() {
 // Each run has a fresh Scriptable environment. Only the in-memory files can persist.
 async function run({
   files = new Map(), signedIn = false, offline = false, missingDirectory = false,
-  family, name = 'Momentum', language = 'en', actions = [], queryParameters = {},
+  family, name = 'Momentum', language = 'en', actions = [], queryParameters = {}, clock = Date,
   preferences = new Map(), choices = [], webFailure, onTable, remoteItems = [{ ...task }]
 } = {}) {
   const requests = [];
   const labels = [];
   const links = [];
   const cloudCalls = [];
-  const result = { requests, labels, links, bars: [], weekText: [], previews: [], replies: [], events: [], completed: 0 };
+  const result = { requests, labels, links, bars: [], weekText: [], stackText: [], previews: [], replies: [], events: [], completed: 0 };
   function unavailable(method) {
     cloudCalls.push(method);
     throw new Error(`iCloud unavailable: ${method}`);
@@ -168,6 +168,7 @@ async function run({
     addSpacer() {}
     addText(text) {
       labels.push(text);
+      result.stackText.push(text);
       return {};
     }
     addStack() { return new Stack(); }
@@ -210,7 +211,10 @@ async function run({
   class Size {
     constructor(width, height) { Object.assign(this, { width, height }); }
   }
-  class Color { static dynamic() {} }
+  class Color {
+    static dynamic() {}
+    static white() { return new Color('#FFFFFF'); }
+  }
   const Font = {
     systemFont() {}, boldSystemFont() {}, mediumSystemFont() {},
     semiboldSystemFont() {}
@@ -222,7 +226,7 @@ async function run({
   const URLScheme = { forRunningScript: () => `scriptable:///run?scriptName=${encodeURIComponent(name)}` };
   await script.runInNewContext({
     FileManager, Keychain, Request, Alert, Timer, UITable, UITableRow, Color, Font, WebView, ListWidget, Script, URLScheme,
-    DrawContext, Path, Rect, Size, Point: class {},
+    DrawContext, Path, Rect, Size, Point: class {}, Date: clock,
     Device: { language: () => language },
     args: { queryParameters },
     config: { runsInWidget: !!family, widgetFamily: family }
@@ -255,6 +259,8 @@ test('first paint contains the full local week even before WebKit runs the scrip
   const files = localCache({ ...task, title: 'Local </script><script>bad()</script>' });
   const { html, events, replies, requests } = await run({ signedIn: true, files });
   const markup = html.split('<script>')[0];
+  assert.ok(markup.includes('min-height:clamp(150px,31dvh,270px)'));
+  assert.ok(markup.includes('grid-auto-rows:clamp(30px,4.4dvh,36px)'));
   assert.equal(markup.match(/data-cell="/g).length, 7);
   assert.match(markup, /Local &lt;\/script&gt;/);
   assert.match(markup, /id="agenda"/);
@@ -435,9 +441,9 @@ test('a full widget limits rows, reports overflow and excludes notes and deleted
   const tasks = Array.from({ length: 12 }, (_, i) => ({ ...task, id: String(i), title: 'Task ' + i }));
   const files = localCache({ ...task, type: 'note' }, { ...task, id: 'removed', deletedAt: 1 }, ...tasks);
   for (const [family, count] of [['small', 1], ['medium', 3], ['large', 5]]) {
-    const { labels } = await run({ family, files });
+    const { labels, stackText } = await run({ family, files });
     assert.ok(!labels.includes(task.title));
-    assert.equal(labels.filter(text => text.startsWith('Task ')).length, count);
+    assert.equal(stackText.filter(text => text.startsWith('Task ')).length, count);
     if (family !== 'small') assert.ok(labels.includes(`+${tasks.length - count} more`));
   }
 });
@@ -446,8 +452,11 @@ test('large widget keeps seven full weekday and date columns with or without tas
   for (const language of ['en', 'zh']) {
     const days = language === 'zh' ? [...'一二三四五六日'] : ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
     for (const files of [localCache(), localCache(task)]) {
-      const { weekText } = await run({ family: 'large', files, language });
+      const { weekText: drawn, bars } = await run({ family: 'large', files, language });
+      const weekText = drawn.filter(({ rect }) => rect.y < 68);
       assert.equal(weekText.length, 14);
+      const headerBottom = Math.max(...weekText.map(({ rect }) => rect.y + rect.height));
+      assert.ok(bars.every(bar => bar.y >= 68 && bar.y >= headerBottom));
       for (const { rect, size, centered } of weekText) {
         assert.equal(centered, true);
         assert.equal(size.width, 350);
@@ -466,6 +475,47 @@ test('large widget keeps seven full weekday and date columns with or without tas
         assert.ok(date && date.rect.y > label.rect.y, day);
       });
     }
+  }
+});
+
+// Anchor these tasks to a local Wednesday in a week that crosses New Year's Day.
+class WidgetDate extends Date {
+  static now() { return new Date(2026, 11, 30, 12).getTime(); }
+  constructor(...args) { super(...(args.length ? args : [WidgetDate.now()])); }
+}
+
+test('large widget aligns single-day and multi-day bars and labels date ranges without titles', async () => {
+  const wed = { ...task, id: 'wed', startDate: '2026-12-30', endDate: '2026-12-30' };
+  const span = { ...wed, id: 'span', startDate: '2026-12-29', title: 'Study' };
+  for (const title of ['Study', '']) {
+    const files = localCache(wed, { ...span, title });
+    const { bars, weekText } = await run({ family: 'large', files, clock: WidgetDate });
+    assert.equal(bars.length, 2);
+    assert.ok(bars.every(bar => bar.height === 27 && bar.y >= 68));
+    const single = bars.find(bar => bar.width <= 50);
+    const multi = bars.find(bar => bar.width > 50);
+    assert.ok(single && single.x >= 100 && single.x + single.width <= 150);
+    assert.ok(multi && multi.x >= 50 && multi.x < 100 && multi.x + multi.width <= 150);
+    const captions = weekText.filter(({ rect }) => rect.y >= 68);
+    assert.deepEqual(captions.map(entry => entry.text), [title || '12/29-12/30']);
+    const [caption] = captions;
+    assert.ok(caption.rect.y >= multi.y && caption.rect.y < multi.y + multi.height);
+    assert.ok(caption.rect.x >= multi.x && caption.rect.x + caption.rect.width <= multi.x + multi.width);
+  }
+});
+
+test('the large widget uses compact lanes for more than three tasks', async () => {
+  const tasks = Array.from({ length: 4 }, (_, i) => ({ ...task, id: String(i), title: 'Trip ' + i }));
+  for (const count of [3, 4]) {
+    const files = localCache(...tasks.slice(0, count));
+    const { bars, weekText } = await run({ family: 'large', files });
+    assert.equal(bars.length, 3);
+    const bottom = Math.max(...weekText.filter(({ rect }) => rect.y < 68).map(({ rect }) => rect.y + rect.height));
+    assert.ok(bars[0].y >= bottom);
+    bars.forEach((bar, i) => {
+      assert.equal(bar.height, count > 3 ? 15 : 27);
+      if (count > 3) assert.equal(bar.y, bars[0].y + i * 20);
+    });
   }
 });
 

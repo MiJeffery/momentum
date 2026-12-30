@@ -88,9 +88,9 @@ jobs:
             const notes = [
               `[iOS · Scriptable](${base}/Momentum-iOS.scriptable) · [Mac · Apple Silicon](${base}/Momentum-v${VERSION}-macOS-arm64.dmg)`,
               "",
-              "修复大号小组件截断星期和日期的问题。导入后，请在「编辑小组件」中选择新版脚本。",
+              "周视图随屏幕高度调整。大号小组件放大了日期和跨天任务条，收紧了待办间距。",
               "",
-              "The large widget now keeps all seven weekdays and dates visible. After importing, select the new script in Edit Widget.",
+              "Week view adapts to your screen height. The large widget shows bigger dates, labeled multi-day bars and closer spacing between tasks.",
               "",
               `[主屏幕图标 · Home Screen icon](https://github.com/${REPO}/blob/${TAG}/MomentumIOS/README.md#home-screen-icon)`,
               "",

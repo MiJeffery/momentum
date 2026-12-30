@@ -253,7 +253,7 @@ function widgetRing(done, total) {
   return ctx.getImage();
 }
 
-function widgetWeek(widget, tasks, today, weekday, labels, colors) {
+function widgetWeek(widget, tasks, today, weekday, labels, colors, rows) {
   const days = Array.from({ length: 7 }, (_, i) => addDays(today, i - weekday));
   // Clip to Monday–Sunday, then pack overlapping segments into separate lanes.
   // As on the Mac, earlier tasks in the user's sort order get the first lane.
@@ -271,35 +271,49 @@ function widgetWeek(widget, tasks, today, weekday, labels, colors) {
   // Scale the labels, dates and bars together. Nested widget stacks can truncate
   // even two-digit dates when iOS distributes the available horizontal space.
   const column = 50;
-  const barsTop = 52;
+  const barsTop = 68;
+  const pitch = rows > 3 ? 20 : 32;
   const ctx = new DrawContext();
-  ctx.size = new Size(column * days.length, barsTop + count * 9);
+  ctx.size = new Size(column * days.length, barsTop + count * pitch);
   ctx.respectScreenScale = true;
   ctx.opaque = false;
   ctx.setTextAlignedCenter();
   days.forEach((date, i) => {
     const x = column * i;
     const selected = date === today;
-    ctx.setFont(Font.mediumSystemFont(12));
+    ctx.setFont(Font.mediumSystemFont(13));
     ctx.setTextColor(selected ? colors.blue : colors.secondary);
-    ctx.drawTextInRect(labels[i], new Rect(x, 0, column, 17));
+    ctx.drawTextInRect(labels[i], new Rect(x, 1, column, 20));
     if (selected) {
       ctx.setFillColor(new Color(COLOR_HEX.blue));
-      ctx.fillEllipse(new Rect(x + column / 2 - 14, 18, 28, 28));
+      ctx.fillEllipse(new Rect(x + column / 2 - 17, 23, 34, 34));
     }
-    ctx.setFont(Font.semiboldSystemFont(16));
+    ctx.setFont(Font.semiboldSystemFont(19));
     ctx.setTextColor(selected ? new Color('#FFFFFF') : colors.primary);
-    ctx.drawTextInRect(String(Number(date.slice(-2))), new Rect(x, 22, column, 24));
+    ctx.drawTextInRect(String(Number(date.slice(-2))), new Rect(x, 28, column, 27));
   });
   lanes.forEach((lane, i) => {
     for (const { start, end, task } of lane) {
       const path = new Path();
       const left = column * start + (task.startDate < days[0] ? 0 : 3);
       const right = column * (end + 1) - (task.endDate > days[6] ? 0 : 3);
-      path.addRoundedRect(new Rect(left, barsTop + i * 9, right - left, 6), 3, 3);
+      path.addRoundedRect(new Rect(left, barsTop + i * pitch, right - left, pitch - 5), 5, 5);
       ctx.addPath(path);
       ctx.setFillColor(new Color(COLOR_HEX[task.color] || COLOR_HEX.blue, task.done ? 0.24 : 0.9));
       ctx.fillPath();
+
+      // Single-day bars are too narrow for text. Keep dates intact on longer bars.
+      const width = right - left - 10;
+      if (width > 40) {
+        const title = Array.from(task.title.trim() ? task.title.trim()
+          : shortMD(task.startDate) + '-' + shortMD(task.endDate));
+        const limit = Math.floor(width / (chinese ? 13 : 8));
+        const label = task.title.trim() && title.length > limit
+          ? title.slice(0, limit - 1).join('') + '...' : title.join('');
+        ctx.setFont(Font.semiboldSystemFont(12));
+        ctx.setTextColor(task.done ? colors.primary : Color.white());
+        ctx.drawTextInRect(label, new Rect(left + 5, barsTop + i * pitch + (pitch - 20) / 2, width, 15));
+      }
     }
   });
   widget.addImage(ctx.getImage());
@@ -391,7 +405,7 @@ function buildWidget(cache, family = config.widgetFamily || 'medium') {
   }
   if (large) {
     widget.addSpacer(11);
-    widgetWeek(widget, tasks, today, weekday, names, colors);
+    widgetWeek(widget, tasks, today, weekday, names, colors, pending.length);
   }
   widget.addSpacer(large ? 10 : 7);
   divider();
@@ -413,8 +427,10 @@ function buildWidget(cache, family = config.widgetFamily || 'medium') {
   }
 
   for (const task of pending.slice(0, limit)) {
-    widget.addSpacer(large ? 7 : 5);
-    widget.addSpacer();
+    // Group a short list at the center instead of stretching two rows apart.
+    widget.addSpacer(5);
+    if (large && pending.length < 3 && task !== pending[0]) widget.addSpacer(21);
+    else widget.addSpacer();
     const row = widget.addStack();
     row.url = runURL({ action: 'item', id: task.id });
     row.centerAlignContent();
@@ -426,7 +442,7 @@ function buildWidget(cache, family = config.widgetFamily || 'medium') {
     dot.borderColor = new Color(COLOR_HEX[task.color] || COLOR_HEX.blue);
     dot.addSpacer();
     row.addSpacer(8);
-    text(row, task.title || tr('Untitled', '无标题'), Font.mediumSystemFont(large ? 15 : 14), colors.primary);
+    text(row, task.title || tr('Untitled', '无标题'), Font.mediumSystemFont(large ? 16 : 14), colors.primary);
     row.addSpacer();
     const stats = checkStats(task.content);
     if (stats.total || task.startDate !== task.endDate) {
@@ -565,7 +581,7 @@ svg{width:21px;height:21px;flex-shrink:0}
 h1,h2,p{margin:0}
 main{max-width:790px;margin:auto;padding:calc(12px + env(safe-area-inset-top)) 16px calc(26px + env(safe-area-inset-bottom))}
 .top,.row,.controls,.agenda,.toolbar,.section,.pager,.checkline{display:flex;align-items:center}
-.top{gap:10px;margin-bottom:17px}
+.top{gap:10px;margin-bottom:12px}
 .wordmark{display:flex;align-items:center;font-size:21px;font-weight:720;letter-spacing:-.85px;gap:8px;flex:1}
 .wordmark svg{width:29px;height:29px}
 .widget,.account,.new,.caption{color:var(--blue);font-weight:550}
@@ -576,7 +592,7 @@ main{max-width:790px;margin:auto;padding:calc(12px + env(safe-area-inset-top)) 1
 .tabs{display:flex;gap:2px;border-radius:11px;background:var(--track);padding:3px}
 .tabs button{flex:1;font-size:14px;font-weight:520;min-height:30px;border-radius:8px}
 .tabs .active{background:var(--segment);font-weight:650;box-shadow:0 1px 3px #0002,0 0 1px #0001}
-.pager{justify-content:space-between;margin:14px 0 10px;min-height:38px;gap:4px}
+.pager{justify-content:space-between;margin:10px 0 9px;min-height:38px;gap:4px}
 h1{font-size:23px;letter-spacing:-.7px;font-weight:690;line-height:1.2}
 .controls{gap:1px;color:var(--blue)}
 .controls button{min-width:32px;min-height:38px;font-weight:550}
@@ -593,13 +609,13 @@ h1{font-size:23px;letter-spacing:-.7px;font-weight:690;line-height:1.2}
 .date small{display:block;width:5px;height:5px;border-radius:50%;background:var(--dim)}
 .date small.off{visibility:hidden}
 .date.chosen small{background:var(--blue)}
-.grid{position:relative;border-top:1px solid var(--line);min-height:172px}
+.grid{position:relative;border-top:1px solid var(--line);min-height:clamp(150px,31dvh,270px)}
 .columns{position:absolute;inset:0}
 .cell{min-width:0;align-items:flex-start}
 .cell+.cell{border-left:1px solid var(--line)}
 .cell.chosen{background:var(--today)}
-.lanes{position:relative;pointer-events:none;padding:10px 0;gap:6px 0;grid-auto-rows:27px}
-.bar{justify-content:flex-start;position:relative;pointer-events:auto;margin:0 2px;text-align:left;color:var(--ink);font-size:12px;border-radius:6px;font-weight:560;padding:0 5px 0 7px;min-width:0;overflow:hidden;isolation:isolate}
+.lanes{position:relative;pointer-events:none;padding:12px 0;gap:7px 0;grid-auto-rows:clamp(30px,4.4dvh,36px)}
+.bar{justify-content:flex-start;position:relative;pointer-events:auto;margin:0 2px;text-align:left;color:var(--ink);font-size:13px;border-radius:7px;font-weight:560;padding:0 5px 0 7px;min-width:0;overflow:hidden;isolation:isolate}
 .bar:before{position:absolute;content:"";inset:0;background:var(--tone);opacity:.16;z-index:-1}
 .bar:after{position:absolute;content:"";inset:0 auto 0 0;width:3px;background:var(--tone)}
 .bar span,.cut{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;display:block}
@@ -617,7 +633,7 @@ h1{font-size:23px;letter-spacing:-.7px;font-weight:690;line-height:1.2}
 .mday b{font-size:13px;width:24px;height:24px}
 .mday.outside b{color:var(--dim)}.mday i{font-size:10px;color:var(--muted);position:absolute;bottom:2px;right:3px;font-style:normal}
 .mday.hasMore{padding-bottom:14px}
-.section{margin:21px 0 11px;gap:8px}
+.section{margin:16px 0 10px;gap:8px}
 h2{font-size:18px;letter-spacing:-.35px;font-weight:660}
 .count{font-size:13px;color:var(--muted);font-weight:540}
 .new{width:36px;height:36px;background:#2973f0;color:white;border-radius:50%;margin-left:auto}
