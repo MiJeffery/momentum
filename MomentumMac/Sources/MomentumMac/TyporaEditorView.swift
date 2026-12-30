@@ -4,8 +4,9 @@ import SwiftUI
 struct TyporaEditorView: View {
     @Bindable var store: AppStore
 
-    @State private var loadedKey: String = ""
-    @State private var editorText: String = ""
+    // Day sections trim trailing newlines in storage. Keep the exact draft only
+    // while its corresponding saved section still matches the current item.
+    @State private var dayDraft: (id: String, day: String, saved: String, text: String)?
     @FocusState private var titleFocused: Bool
 
     private var item: MomentumItem? {
@@ -24,29 +25,15 @@ struct TyporaEditorView: View {
                     headerSection(for: item)
 
                     TyporaTextView(
-                        text: Binding(
-                            get: { editorText },
-                            set: { newVal in
-                                editorText = newVal
-                                commitEditorText(newVal, for: item)
-                            }
-                        ),
+                        text: editorBinding(id: item.id, day: activeDayScope),
                         accentNSColor: NSColor(item.taskColor.swiftUIColor),
                         placeholder: activeDayScope.map { "\(DateHelper.shortMD($0))…" } ?? store.l10n.editorPlaceholder,
                         documentKey: "\(item.id):\(activeDayScope ?? "all")"
                     )
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
-                .onAppear { reloadText(for: item) }
-                .onChange(of: item.id) { _, _ in reloadText(for: item) }
-                .onChange(of: store.dayScope) { _, _ in reloadText(for: item) }
-                .onChange(of: item.content) { _, newContent in
-                    // Sync external updates (e.g. from cloud sync) without clobbering active typing
-                    let expected = activeDayScope.map { MarkdownHelper.extractDaySection(newContent, dateStr: $0) } ?? newContent
-                    if expected != editorText {
-                        editorText = expected
-                    }
-                }
+                .onChange(of: item.id) { dayDraft = nil }
+                .onChange(of: store.dayScope) { dayDraft = nil }
             } else {
                 Color.clear
             }
@@ -61,8 +48,9 @@ struct TyporaEditorView: View {
                 TextField(
                     store.l10n.titlePlaceholder,
                     text: Binding(
-                        get: { item.title },
+                        get: { store.selectedItem?.id == item.id ? store.selectedItem?.title ?? "" : item.title },
                         set: { newVal in
+                            guard store.selectedItem?.id == item.id else { return }
                             store.updateItem(item.id) { $0.title = newVal }
                         }
                     )
@@ -190,20 +178,34 @@ struct TyporaEditorView: View {
         .padding(.bottom, 10)
     }
 
-    private func reloadText(for item: MomentumItem) {
-        let key = "\(item.id):\(activeDayScope ?? "all")"
-        loadedKey = key
-        editorText = activeDayScope.map { MarkdownHelper.extractDaySection(item.content, dateStr: $0) } ?? item.content
+    private func editorBinding(id: String, day: String?) -> Binding<String> {
+        Binding(
+            get: {
+                guard let current = store.selectedItem, current.id == id else { return "" }
+                guard let day else { return current.content }
+                let saved = MarkdownHelper.extractDaySection(current.content, dateStr: day)
+                if let draft = dayDraft, draft.id == id, draft.day == day, draft.saved == saved {
+                    return draft.text
+                }
+                return saved
+            },
+            set: { text in
+                guard store.selectedItem?.id == id, activeDayScope == day else { return }
+                store.updateItem(id) { current in
+                    if let day {
+                        // Merge into the latest content so a mobile edit to a
+                        // different day survives this keystroke.
+                        current.content = MarkdownHelper.updateDaySection(current.content, dateStr: day, newBody: text)
+                        let saved = MarkdownHelper.extractDaySection(current.content, dateStr: day)
+                        dayDraft = (id, day, saved, text)
+                    } else {
+                        current.content = text
+                    }
+                }
+            }
+        )
     }
 
-    private func commitEditorText(_ newVal: String, for item: MomentumItem) {
-        if let scope = activeDayScope {
-            let merged = MarkdownHelper.updateDaySection(item.content, dateStr: scope, newBody: newVal)
-            store.updateItem(item.id) { $0.content = merged }
-        } else {
-            store.updateItem(item.id) { $0.content = newVal }
-        }
-    }
 }
 
 // MARK: - Single Native NSTextView with Live Typora-Style Markdown Rendering
@@ -277,7 +279,7 @@ private struct TyporaTextView: NSViewRepresentable {
             textView.setSelectedRange(NSRange(location: clampedLoc, length: 0))
             textView.applyLiveMarkdownStyling()
             context.coordinator.isProgrammaticUpdate = false
-        } else if accentChanged {
+        } else if accentChanged && !textView.hasMarkedText() {
             textView.applyLiveMarkdownStyling()
         }
     }

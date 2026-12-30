@@ -1,17 +1,13 @@
 import AppKit
 import SwiftUI
 
-private enum WeekDragSession {
-    case bar(taskId: String, mode: BarDragMode, originDate: String, origStart: String, origEnd: String, dragged: Bool)
-    case emptyPending(anchorDate: String)
-    case creating(taskId: String, anchorDate: String)
-}
-
 struct WeekCalendarView: View {
     @Bindable var store: AppStore
 
     @State private var barHitBoxes: [BarHitBox] = []
-    @State private var dragSession: WeekDragSession? = nil
+    @State private var dragSession: CalendarDragSession?
+    @State private var arrival: CalendarArrival?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var lastClickId: String? = nil
     @State private var lastClickTime: Date = .distantPast
     @State private var lastEmptyClick: (day: String, point: CGPoint, time: Date)?
@@ -26,15 +22,20 @@ struct WeekCalendarView: View {
         CalendarPacker.packWeekLanes(weekDays: weekDays, tasks: store.items)
     }
 
-    private var activeDraggingTaskId: String? {
-        switch dragSession {
-        case .bar(let taskId, _, _, _, _, let dragged): return dragged ? taskId : nil
-        case .creating(let taskId, _): return taskId
-        default: return nil
+    var body: some View {
+        ScrollViewReader { proxy in
+            calendar
+                .onChange(of: arrival?.id) { _, id in
+                    guard id != nil else { return }
+                    // The new task is always in the first lane, even in a long week.
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.36)) {
+                        proxy.scrollTo("weekLanes", anchor: .top)
+                    }
+                }
         }
     }
 
-    var body: some View {
+    private var calendar: some View {
         VStack(spacing: 0) {
             // Header
             HStack(alignment: .firstTextBaseline) {
@@ -89,6 +90,7 @@ struct WeekCalendarView: View {
 
                 GeometryReader { geo in
                     let colW = max(1, geo.size.width / 7.0)
+                    let height = max(geo.size.height, CGFloat(lanes.count) * 40 + 60)
                     ScrollView(.vertical, showsIndicators: false) {
                         ZStack(alignment: .topLeading) {
                             // 7 background columns
@@ -104,7 +106,7 @@ struct WeekCalendarView: View {
                                         }
                                 }
                             }
-                            .frame(minHeight: max(geo.size.height, CGFloat(lanes.count) * 40 + 60))
+                            .frame(minHeight: height)
 
                             // Connected Lanes
                             VStack(alignment: .leading, spacing: 8) {
@@ -114,11 +116,13 @@ struct WeekCalendarView: View {
                                             CalendarBarView(
                                                 segment: seg,
                                                 isSelected: store.selectedId == seg.task.id,
-                                                isDragging: activeDraggingTaskId == seg.task.id,
+                                                isDragging: dragSession?.movingTask == seg.task.id,
                                                 compact: false,
                                                 colWidth: colW,
                                                 coordinateSpaceName: "weekContent",
-                                                untitledText: store.l10n.untitled
+                                                untitledText: store.l10n.untitled,
+                                                arrivalOffset: arrival?.id == seg.task.id
+                                                    ? arrival?.selection.offset(compact: false, height: height) : nil
                                             )
                                         }
                                     }
@@ -128,9 +132,17 @@ struct WeekCalendarView: View {
                             .padding(.top, 12)
                             .padding(.bottom, 24)
                         }
+                        .overlay(alignment: .topLeading) {
+                            CalendarSelectionPreview(
+                                selection: dragSession?.selection, weekStart: store.weekStart,
+                                colWidth: colW, height: height, compact: false,
+                                itemCount: store.items.count, chinese: store.l10n.zh
+                            )
+                        }
                         .coordinateSpace(name: "weekContent")
                         .contentShape(Rectangle())
                         .gesture(unifiedWeekDragGesture(colW: colW))
+                        .id("weekLanes")
                     }
                     .onPreferenceChange(BarHitBoxKey.self) { barHitBoxes = $0 }
                 }
@@ -143,6 +155,11 @@ struct WeekCalendarView: View {
             )
             .padding(.horizontal, 14)
             .padding(.bottom, 14)
+        }
+        .task(id: arrival?.id) {
+            guard arrival != nil else { return }
+            do { try await Task.sleep(for: .seconds(1.2)) } catch { return }
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) { arrival = nil }
         }
     }
 
@@ -239,25 +256,23 @@ struct WeekCalendarView: View {
                     }
 
                 case .emptyPending(let anchorDate):
-                    guard dist >= 18 else { return }
-                    let s = anchorDate <= hoverDate ? anchorDate : hoverDate
-                    let e = anchorDate <= hoverDate ? hoverDate : anchorDate
-                    let created = store.createNewItem(startDate: s, endDate: e)
-                    dragSession = .creating(taskId: created.id, anchorDate: anchorDate)
-
-                case .creating(let taskId, let anchorDate):
-                    let s = anchorDate <= hoverDate ? anchorDate : hoverDate
-                    let e = anchorDate <= hoverDate ? hoverDate : anchorDate
-                    if let existing = store.items.first(where: { $0.id == taskId }),
-                       (existing.startDate != s || existing.endDate != e) {
-                        store.updateItem(taskId) {
-                            $0.startDate = s
-                            $0.endDate = e
-                        }
-                    }
+                    guard dist >= 18, (0..<(7 * colW)).contains(value.location.x) else { return }
+                    dragSession = .selecting(CalendarSelection(anchor: anchorDate, end: hoverDate, pointerY: value.location.y))
+                case .selecting(let draft):
+                    guard (0..<(7 * colW)).contains(value.location.x) else { return }
+                    dragSession = .selecting(CalendarSelection(anchor: draft.anchor, end: hoverDate, pointerY: value.location.y))
                 }
             }
             .onEnded { value in
+                if case .selecting(let draft) = dragSession {
+                    lastEmptyClick = nil
+                    lastClickId = nil
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.36)) {
+                        dragSession = nil
+                        arrival = draft.commit(to: store)
+                    }
+                    return
+                }
                 defer { dragSession = nil }
                 // Only a press that stayed on empty space can be part of a double-click.
                 // A bar interaction or a completed drag-to-create breaks the sequence.

@@ -28,22 +28,25 @@ open MomentumMac/build/Momentum.app
 
 - Click **Sign In** in the top-right corner → **Continue with GitHub** (or Email/Password) to enable live background sync.
 - Click **Copy Token** in the Account popover to reuse your session token in iOS Scriptable or the CLI.
-- In **Week**, double-click an empty column to create a task for that date and type its title. Drag across columns to create a multi-day task.
+- In **Week**, double-click an empty column to create a task for that date and type its title. Drag in **Week** or **Month** to preview a date range. Release to create the task and see it slide into place.
+- In **Notes**, drag the divider to adjust the width of the list. Momentum remembers your choice.
 
 ### 2. iOS (Scriptable)
 1. Install [Scriptable](https://scriptable.app/) and [download Momentum for iOS](https://github.com/MiJeffery/momentum/releases/latest/download/Momentum-iOS.scriptable).
 2. In **Files**, share the downloaded `.scriptable` file with **Scriptable** and confirm the import.
 3. [Run Momentum](https://open.scriptable.app/run/Momentum). Tap **Widgets** to preview all sizes. Use **Account → Language** for English, Simplified Chinese or the system default. See the [widget setup guide](./MomentumIOS/README.md#home-screen-widgets).
 
+Sign in to the same account on both devices. The calendar syncs blank tasks and notes while you type. Starting in v1.0.5, the iOS script [checks for updates automatically](./MomentumIOS/README.md#automatic-updates).
+
 If you see an iCloud prompt during import, follow the [manual setup instructions](./MomentumIOS/README.md#manual-setup).
 
 ### 3. CLI (for Humans & AI Agents)
 See [`MomentumCLI/README.md`](./MomentumCLI/README.md).
 
-Install from the [release page](https://github.com/MiJeffery/momentum/releases/latest) with Node.js 18+. For example, to install v1.0.1:
+Install from the [release page](https://github.com/MiJeffery/momentum/releases/latest) with Node.js 18+. For example, to install v1.0.5:
 
 ```bash
-npm install -g https://github.com/MiJeffery/momentum/releases/download/v1.0.1/momentum-cli-v1.0.1.tgz
+npm install -g https://github.com/MiJeffery/momentum/releases/download/v1.0.5/momentum-cli-v1.0.5.tgz
 ```
 
 Or link from source:

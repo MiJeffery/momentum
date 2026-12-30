@@ -77,20 +77,21 @@ const cachePath = localFiles.joinPath(localFiles.documentsDirectory(), CACHE_FIL
 
 function loadCache() {
   if (!localFiles.fileExists(cachePath)) {
-    return { lastSyncedAt: 0, items: [] };
+    return { lastSyncedAt: 0, items: [], pending: [] };
   }
   const contents = localFiles.readString(cachePath);
   try {
     const parsed = JSON.parse(contents);
     if (!parsed || !Array.isArray(parsed.items)) throw new Error('Invalid Momentum cache');
-    return {
-      lastSyncedAt: Number(parsed.lastSyncedAt) || 0,
-      items: parsed.items
-    };
+    const lastSyncedAt = Number(parsed.lastSyncedAt) || 0;
+    // Only legacy caches infer unsent edits from the server clock.
+    const pending = Array.isArray(parsed.pending) ? parsed.pending :
+      parsed.items.filter(i => hasID(i) && i.updatedAt > lastSyncedAt).map(i => i.id);
+    return { lastSyncedAt, items: parsed.items, pending };
   } catch {
     // Preserve a damaged file before a fresh sync can overwrite it.
     localFiles.move(cachePath, cachePath + '.' + Date.now() + '.bak');
-    return { lastSyncedAt: 0, items: [] };
+    return { lastSyncedAt: 0, items: [], pending: [] };
   }
 }
 
@@ -127,7 +128,7 @@ async function apiRequest(server, path, method, body, token, timeout = 15) {
   req.timeoutInterval = config.runsInWidget ? 4 : timeout;
   const json = await req.loadJSON();
   const status = req.response ? req.response.statusCode : 200;
-  if (status >= 400) {
+  if (status < 200 || status >= 300) {
     throw new Error(json.error || `Request failed (${status})`);
   }
   return json;
@@ -170,24 +171,44 @@ function mergeLWW(cache, remoteItems) {
   cache.items = [...map.values(), ...cache.items.filter(i => !hasID(i))];
 }
 
-async function syncWithCloud(cache, timeout) {
+// Keep the download cursor independent of local edits. An edit made while a
+// request is in flight must survive even if its timestamp precedes serverTime.
+let lastFullPull = 0;
+async function syncWithCloud(cache, timeout, full = false) {
   const creds = getCreds();
   if (!creds.token) return { ok: false, reason: 'not_signed_in' };
-
-  const pending = cache.items.filter(i => hasID(i) && (i.updatedAt ?? 0) > cache.lastSyncedAt);
+  full = full || Date.now() - lastFullPull >= 300000;
+  const ids = new Set(cache.pending);
+  const changes = cache.items.filter(i => hasID(i) && ids.has(i.id));
+  const sent = new Map(changes.map(i => [i.id, i.updatedAt]));
+  const cursor = full ? 0 : Math.max(0, cache.lastSyncedAt - 30000);
   try {
-    const res = await apiRequest(
-      creds.server,
-      '/api/sync',
-      'POST',
-      { lastSyncedAt: cache.lastSyncedAt, changes: pending },
-      creds.token, timeout
-    );
-    const received = Array.isArray(res.items) ? res.items.filter(hasID) : [];
-    if (received.length) mergeLWW(cache, received);
-    const maxItemTs = received.reduce((m, i) => Math.max(m, Number(i.updatedAt) || 0), 0);
-    cache.lastSyncedAt = Math.max(cache.lastSyncedAt, res.serverTime || 0, maxItemTs);
-    saveCache(cache);
+    const res = await apiRequest(creds.server, '/api/sync', 'POST',
+      { lastSyncedAt: cursor, changes }, creds.token, timeout);
+    if (!res || !Array.isArray(res.items) || !Number.isFinite(res.serverTime)) {
+      throw new Error('Invalid sync response');
+    }
+    const received = res.items.filter(hasID);
+    // The foreground editor or a widget may have written a newer copy.
+    const latest = loadCache();
+    const pending = new Set(latest.pending);
+    const local = new Map(latest.items.filter(hasID).map(i => [i.id, i]));
+    for (const [id, stamp] of sent) {
+      if (local.get(id)?.updatedAt === stamp) pending.delete(id);
+    }
+    for (const remote of received) {
+      const here = local.get(remote.id);
+      if (!here) continue;
+      if (remote.updatedAt >= here.updatedAt) pending.delete(here.id);
+      // Repair edits skipped by the old cursor logic, including deletions.
+      else if (full && here.updatedAt > remote.updatedAt && !sent.has(here.id)) pending.add(here.id);
+    }
+    mergeLWW(latest, received);
+    latest.pending = [...pending];
+    latest.lastSyncedAt = Math.max(cache.lastSyncedAt, latest.lastSyncedAt, res.serverTime);
+    saveCache(latest);
+    Object.assign(cache, latest);
+    if (full) lastFullPull = Date.now();
     return { ok: true };
   } catch (err) {
     return { ok: false, reason: err.message };
@@ -253,6 +274,38 @@ function widgetRing(done, total) {
   return ctx.getImage();
 }
 
+function widgetTaskTitle(task) {
+  const title = task.title.trim().replace(/\s+/g, ' ');
+  if (title) return title;
+  for (const line of task.content.split(/\r\n?|\n/)) {
+    // The editor inserts day headings above a task's notes.
+    if (/^\s*##\s+\d{1,2}\/\d{1,2}\s*$/.test(line)) continue;
+    const plain = line.trim()
+      .replace(/^(?:>\s*|(?:#{1,6}|[-+*]|\d+[.)])(?:\s+|$)|\[[ xX]\]\s*)+/, '')
+      .replace(/^(\*\*|__|~~|[*_\x60])(.+)\1$/, '$2').trim();
+    if (plain) return plain;
+  }
+  return tr('Untitled', '无标题');
+}
+
+// DrawContext has no text measurement API. Estimate by glyph, independently of the UI language.
+function widgetBarCaption(title, width) {
+  const minSize = width < 50 ? 10 : 11;
+  const limit = width / minSize;
+  const glyphs = typeof Intl !== 'undefined' && Intl.Segmenter
+    ? new Intl.Segmenter().segment(title) : title;
+  let units = 0;
+  let prefix = '';
+  for (const entry of glyphs) {
+    const glyph = entry.segment || entry;
+    units += /[^\x00-\x7f]|[MWmw@]/.test(glyph) ? 1
+      : /[ilI1t.,' :!]/.test(glyph) ? 0.35 : /[A-Z]/.test(glyph) ? 0.75 : 0.6;
+    if (units > limit) return { text: prefix.trimEnd() + '…', size: minSize };
+    if (units + 1 <= limit) prefix += glyph;
+  }
+  return { text: title, size: Math.min(12, Math.floor(width / units)) };
+}
+
 function widgetWeek(widget, tasks, today, weekday, labels, colors, rows) {
   const days = Array.from({ length: 7 }, (_, i) => addDays(today, i - weekday));
   // Clip to Monday–Sunday, then pack overlapping segments into separate lanes.
@@ -302,18 +355,14 @@ function widgetWeek(widget, tasks, today, weekday, labels, colors, rows) {
       ctx.setFillColor(new Color(COLOR_HEX[task.color] || COLOR_HEX.blue, task.done ? 0.24 : 0.9));
       ctx.fillPath();
 
-      // Single-day bars are too narrow for text. Keep dates intact on longer bars.
-      const width = right - left - 10;
-      if (width > 40) {
-        const title = Array.from(task.title.trim() ? task.title.trim()
-          : shortMD(task.startDate) + '-' + shortMD(task.endDate));
-        const limit = Math.floor(width / (chinese ? 13 : 8));
-        const label = task.title.trim() && title.length > limit
-          ? title.slice(0, limit - 1).join('') + '...' : title.join('');
-        ctx.setFont(Font.semiboldSystemFont(12));
-        ctx.setTextColor(task.done ? colors.primary : Color.white());
-        ctx.drawTextInRect(label, new Rect(left + 5, barsTop + i * pitch + (pitch - 20) / 2, width, 15));
-      }
+      const inset = start === end ? 2 : 4;
+      const width = right - left - 2 * inset;
+      const caption = widgetBarCaption(widgetTaskTitle(task), width);
+      const height = caption.size + 3;
+      const y = barsTop + i * pitch + (pitch - 5 - height) / 2;
+      ctx.setFont(Font.semiboldSystemFont(caption.size));
+      ctx.setTextColor(task.done ? colors.primary : Color.white());
+      ctx.drawTextInRect(caption.text, new Rect(left + inset, y, width, height));
     }
   });
   widget.addImage(ctx.getImage());
@@ -422,7 +471,7 @@ function buildWidget(cache, family = config.widgetFamily || 'medium') {
     widget.addSpacer();
     text(widget, tr(pending.length + ' to do', pending.length + ' 项待办'), Font.mediumSystemFont(11), colors.secondary);
     widget.addSpacer(3);
-    text(widget, pending[0].title || tr('Untitled', '无标题'), Font.semiboldSystemFont(14), colors.primary, 2);
+    text(widget, widgetTaskTitle(pending[0]), Font.semiboldSystemFont(14), colors.primary, 2);
     return widget;
   }
 
@@ -442,13 +491,16 @@ function buildWidget(cache, family = config.widgetFamily || 'medium') {
     dot.borderColor = new Color(COLOR_HEX[task.color] || COLOR_HEX.blue);
     dot.addSpacer();
     row.addSpacer(8);
-    text(row, task.title || tr('Untitled', '无标题'), Font.mediumSystemFont(large ? 16 : 14), colors.primary);
+    text(row, widgetTaskTitle(task), Font.mediumSystemFont(large ? 16 : 14), colors.primary);
     row.addSpacer();
     const stats = checkStats(task.content);
-    if (stats.total || task.startDate !== task.endDate) {
+    if (task.startDate !== task.endDate) {
       row.addSpacer(6);
-      const caption = stats.total ? `${stats.done}/${stats.total}` : `${shortMD(task.startDate)}–${shortMD(task.endDate)}`;
-      text(row, caption, Font.mediumSystemFont(12), colors.secondary);
+      text(row, `${shortMD(task.startDate)}–${shortMD(task.endDate)}`, Font.mediumSystemFont(12), colors.secondary);
+    }
+    if (stats.total) {
+      row.addSpacer(6);
+      text(row, `${stats.done}/${stats.total}`, Font.mediumSystemFont(12), colors.secondary);
     }
   }
   widget.addSpacer();
@@ -468,7 +520,7 @@ async function showAuthFlow(cache) {
     sheet.addCancelAction(tr('Cancel', '取消'));
     const idx = await sheet.presentSheet();
     if (idx === 0) {
-      const r = await syncWithCloud(cache);
+      const r = await syncWithCloud(cache, 15, true);
       const a = new Alert();
       a.title = r.ok ? tr('Synced', '同步完成') : tr('Sync Failed', '同步失败');
       if (!r.ok) a.message = r.reason;
@@ -560,7 +612,7 @@ async function showAuthFlow(cache) {
 }
 
 function calendarScript(initial) {
-  return `(${calendarApp.toString()})(${pageJSON(initial)});`;
+  return `(${calendarApp.toString()})(${pageJSON(initial)},false,${uuid.toString()});`;
 }
 
 function calendarHTML(initial) {
@@ -698,7 +750,7 @@ summary{color:var(--blue);cursor:pointer;padding:6px 0}
 
 // Render the first week in Scriptable so the page has content before WebKit runs any JS.
 // The WebView uses the same renderer for navigation and later updates.
-function calendarApp(state, renderOnly = false) {
+function calendarApp(state, renderOnly = false, createID) {
   const { today, colors, route } = state;
   let zh = state.zh;
   const t = (en, cn) => zh ? cn : en;
@@ -744,40 +796,53 @@ function calendarApp(state, renderOnly = false) {
   const main = byId('app');
   const sheet = byId('sheet');
   let waitingForItem = route.action === 'item' && !get(route.id);
-  let pending = null, waiter = null, busy = false, timer;
+  const queue = [];
+  let waiter, inFlight, busy = false, timer;
+  let draft, flushTimer, creating = false, removed = false;
+  const dirty = new Set();
   function notice(text) {
     byId('notice').textContent = text;
     clearTimeout(timer);
     timer = setTimeout(() => byId('notice').textContent = '',3500);
   }
-  window.nextAction = callback => {
-    if (!pending) { waiter = callback; return; }
-    const action = pending;
-    pending = null;
-    callback(action);
-  };
-  function send(action) {
-    if (busy) return;
-    busy = true;
-    if (waiter) {
-      const respond = waiter;
-      waiter = null;
-      respond(action);
-    } else pending = action;
+  // WebKit may receive input before Scriptable starts listening. Keep one
+  // ordered stream of edits and let polling yield to the editor.
+  function dispatch() {
+    if (!waiter || !queue.length) return;
+    const respond = waiter;
+    waiter = null;
+    inFlight = queue.shift();
+    respond(inFlight);
   }
+  window.nextAction = callback => { waiter = callback; dispatch(); };
+  function send(action) {
+    if (action.type !== 'draft' && action.type !== 'sync') busy = true;
+    const prev = queue[queue.length-1];
+    if (action.type === 'draft' && prev?.type === 'draft' && prev.item.id === action.item.id) {
+      prev.item = action.item;
+      prev.fields = [...new Set([...prev.fields, ...action.fields])];
+    } else queue.push(action);
+    dispatch();
+  }
+  function poll() {
+    if (state.signedIn && !document.hidden && !busy && !inFlight && !queue.length) send({type:'sync'});
+  }
+  if (typeof setInterval === 'function') setInterval(poll, 4000);
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) flush();
+    else poll();
+  });
   window.receive = reply => {
-    // A slow launch sync must not dismiss an editor or acknowledge a queued edit.
-    if (reply.type === 'sync') {
-      state.items = reply.items;
-      if (byId('search')) byId('agenda').innerHTML = agenda();
-      else draw();
-      if (waitingForItem && !sheet.open && get(route.id)) showEditor(get(route.id));
-      waitingForItem = false;
-      return;
-    }
-    busy = false;
+    // A launch pull does not acknowledge the editor's first queued action.
+    const ack = inFlight?.type === reply.type ? inFlight : null;
+    if (ack) inFlight = null;
+    if (reply.refreshing) setTimeout(poll, 550);
+    const background = reply.type === 'sync' || reply.type === 'draft';
+    if (!background) busy = false;
     if (reply.error) {
-      if (sheet.open) byId('formError').textContent = reply.error;
+      if (reply.removed) removed = true;
+      if (ack?.fields) for (const key of ack.fields) dirty.add(key);
+      if (sheet.open && byId('formError')) byId('formError').textContent = reply.error;
       else notice(reply.error);
       return;
     }
@@ -786,9 +851,33 @@ function calendarApp(state, renderOnly = false) {
       zh = reply.zh;
       document.documentElement.lang = zh ? 'zh-CN' : 'en';
     }
+    if (typeof reply.signedIn === 'boolean') state.signedIn = reply.signedIn;
+    const redraw = !background || JSON.stringify(state.items) !== JSON.stringify(reply.items);
     state.items = reply.items;
-    state.signedIn = reply.signedIn;
+    if (background) {
+      if (draft && sheet.open) {
+        const incoming = get(draft.id);
+        if (incoming) {
+          creating = false;
+          updateEditor(incoming);
+        } else if (!creating && !removed) {
+          // Keep the text available to copy, without resurrecting the item.
+          removed = true;
+          clearTimeout(flushTimer);
+          byId('formError').textContent = t('Deleted on another device. Copy any text you need before closing.',
+            '已在另一台设备删除，关闭前可复制需要的文字。');
+        }
+      }
+      if (redraw && !sheet.open) {
+        if (byId('search')) byId('agenda').innerHTML = agenda();
+        else draw();
+      }
+      if (waitingForItem && !sheet.open && get(route.id)) showEditor(get(route.id));
+      if (!reply.refreshing) waitingForItem = false;
+      return;
+    }
     if (sheet.open) sheet.close();
+    draft = null;
     draw();
   };
 
@@ -915,18 +1004,22 @@ function calendarApp(state, renderOnly = false) {
       <li>${t('Hold the widget → Edit Widget → Script → Momentum.','长按小组件 → 编辑小组件 → Script → Momentum。')}</li></ol></details>`);
   }
 
-  let draft;
   function showEditor(item) {
     const note = item ? item.type==='note' : mode==='notes';
     const start = all || note ? today : date;
-    draft = item ? {...item} : { type:note?'note':'task', title:'', content:'', done:false,
+    clearTimeout(flushTimer);
+    flushTimer = null;
+    dirty.clear();
+    creating = !item;
+    removed = false;
+    draft = item ? {...item} : { id:createID(), type:note?'note':'task', title:'', content:'', done:false,
       startDate:start, endDate:start, color:'blue' };
     const caption = note ? (item?t('Edit note','编辑笔记'):t('New note','新建笔记')) :
       (item?t('Edit task','编辑任务'):t('New task','新建任务'));
     const names = t(['Blue','Orange','Green','Purple','Pink','Teal'],['蓝色','橙色','绿色','紫色','粉色','青色']);
     const swatches = Object.keys(colors).map((key,i)=>
       `<button class="swatch${draft.color===key?' active':''}" data-color="${key}" style="--tone:${colors[key]}" aria-label="${names[i]}"><span></span></button>`).join('');
-    showSheet(`<div class="toolbar"><button data-action="close">${t('Cancel','取消')}</button><strong>${caption}</strong><button data-action="save">${t('Save','保存')}</button></div>
+    showSheet(`<div class="toolbar"><h2>${caption}</h2><button data-action="save">${t('Done','完成')}</button></div>
       <div class="box">
         <input id="name" aria-label="${t('Title','标题')}" placeholder="${t('Title','标题')}" value="${escape(draft.title)}" enterkeyhint="next">
         ${note?'':`<div class="range"><label>${t('Starts','开始')}<input id="start" type="date" value="${escape(draft.startDate)}"></label>
@@ -936,11 +1029,14 @@ function calendarApp(state, renderOnly = false) {
       <div class="tools"><button data-action="todo">${icon('list')}${t('Checklist','清单项')}</button>
       <button data-action="append">${icon('plus')}${t('Append','追加记录')}</button></div>
       <div id="checks"></div></div>
-      <div class="end">${item?`<button class="remove" data-action="delete">${icon('trash')}${t('Delete','删除')}</button>`:'<span></span>'}
+      <div class="end"><button class="remove" data-action="delete">${icon('trash')}${t('Delete','删除')}</button>
       ${note?'':`<button class="flag" data-action="flag">${draft.done?t('Reopen','标为未完成'):t('Mark complete','标为完成')}</button>`}</div>`);
     byId('content').value = draft.content || '';
     refreshChecks();
-    if (!item) byId('name').focus();
+    if (!item) {
+      byId('name').focus();
+      send({type:'draft', create:true, item:{...draft}, fields:[]});
+    }
   }
 
   function refreshChecks() {
@@ -948,22 +1044,65 @@ function calendarApp(state, renderOnly = false) {
       `<button class="checkline" data-check="${c.index}" aria-pressed="${c.done}"><i class="${c.done?'done':''}">${c.done?icon('check'):''}</i><span class="${c.done?'finished':''}">${escape(c.label)}</span></button>`).join('');
   }
 
-  function save() {
-    draft.title = byId('name').value.trim();
-    if (!draft.title) { byId('name').focus(); byId('formError').textContent = t('Enter a title.','请输入标题。'); return; }
-    if (draft.type==='task') {
-      draft.startDate = byId('start').value;
-      draft.endDate = byId('end').value;
+  // Update untouched fields in place. Replacing the sheet would reset the
+  // cursor, interrupt Chinese input and lose changes still waiting to be sent.
+  const inputs = {title:'name',content:'content',startDate:'start',endDate:'end'};
+  function updateEditor(item) {
+    const protectedKeys = new Set(dirty);
+    for (const action of [inFlight,...queue]) {
+      if (action?.item?.id === draft.id) {
+        for (const key of action.fields) protectedKeys.add(key);
+      }
+    }
+    for (const key of ['title','content','startDate','endDate','done','color']) {
+      if (protectedKeys.has(key) || draft[key] === item[key]) continue;
+      draft[key] = item[key];
+      const field = inputs[key] && byId(inputs[key]);
+      if (field && field.value !== item[key]) {
+        const focused = document.activeElement === field && typeof field.selectionStart === 'number';
+        const start = field.selectionStart, end = field.selectionEnd;
+        field.value = item[key];
+        if (focused) field.setSelectionRange(start,end);
+        if (key === 'content') refreshChecks();
+      }
+      if (key === 'color') sheet.querySelectorAll('.swatch').forEach(b=>b.classList.toggle('active', b.dataset.color === item.color));
+      if (key === 'done' && draft.type === 'task') {
+        sheet.querySelector('.flag').textContent = item.done ? t('Reopen','标为未完成') : t('Mark complete','标为完成');
+      }
+    }
+  }
+  function changed(...keys) {
+    if (!draft || busy || removed) return;
+    for (const key of keys) dirty.add(key);
+    // Throttle, don't debounce. Long uninterrupted typing still reaches the Mac.
+    if (flushTimer == null) flushTimer = setTimeout(() => flush(), 450);
+  }
+  function flush(finish = false) {
+    clearTimeout(flushTimer);
+    flushTimer = null;
+    if (!draft || busy || (!dirty.size && !finish)) return;
+    if (removed) {
+      if (finish) { draft = null; sheet.close(); draw(); }
+      return;
+    }
+    for (const key of dirty) {
+      if (inputs[key]) draft[key] = byId(inputs[key]).value;
+    }
+    if (draft.type === 'task') {
       if (!draft.startDate || !draft.endDate || draft.endDate < draft.startDate) {
         byId('formError').textContent = t('Check the dates.','请检查起止日期。');
         return;
       }
-      if (!taskOn(draft,date)) date = draft.startDate;
+      if (finish && !taskOn(draft,date)) date = draft.startDate;
     }
-    draft.content = byId('content').value;
-    query = '';
-    send({type:'save',item:draft});
+    if (finish) query = '';
+    send({type:finish?'save':'draft',create:creating,item:{...draft},fields:[...dirty]});
+    dirty.clear();
   }
+  document.addEventListener('cancel', event => {
+    if (draft && sheet.open) { event.preventDefault(); flush(true); }
+  }, true);
+  document.addEventListener('focusout', () => flush());
 
   function step(delta) {
     if (mode==='month') {
@@ -977,7 +1116,9 @@ function calendarApp(state, renderOnly = false) {
   document.addEventListener('input', event => {
     const key = event.target.id;
     if (key==='search') { query = event.target.value; byId('agenda').innerHTML = agenda(); }
-    if (key==='content') refreshChecks();
+    if (key==='name') changed('title');
+    if (key==='content') { refreshChecks(); changed('content'); }
+    if (key==='start' || key==='end') changed('startDate','endDate');
     if ((key==='start'||key==='end') && byId('start').value > byId('end').value) {
       byId(key==='start'?'end':'start').value = event.target.value;
     }
@@ -1006,6 +1147,7 @@ function calendarApp(state, renderOnly = false) {
     else if (d.preview) { send({type:'preview',family:d.preview}); return; }
     else if (d.color) {
       draft.color = d.color;
+      changed('color');
       sheet.querySelectorAll('.swatch').forEach(b=>b.classList.toggle('active',b===button));
       return;
     } else if (d.check !== undefined) {
@@ -1013,6 +1155,7 @@ function calendarApp(state, renderOnly = false) {
       const lines = field.value.split('\n');
       lines[d.check] = lines[d.check].replace(/\[([ xX])\]/,(_,v)=>v===' '?'[x]':'[ ]');
       field.value = lines.join('\n');
+      changed('content');
       refreshChecks();
       return;
     } else switch (d.action) {
@@ -1030,19 +1173,24 @@ function calendarApp(state, renderOnly = false) {
         field.focus();
         field.setSelectionRange(field.value.length, field.value.length);
         field.scrollTop = field.scrollHeight;
+        changed('content');
         refreshChecks();
         return;
       }
       case 'flag':
         draft.done = !draft.done;
+        changed('done');
         button.textContent = draft.done ? t('Reopen','标为未完成') : t('Mark complete','标为完成');
         return;
-      case 'save': save(); return;
+      case 'save': flush(true); return;
       case 'delete':
         button.dataset.action = 'confirm';
         button.textContent = t('Confirm deletion','确认删除');
         return;
-      case 'confirm': send({type:'delete',id:draft.id}); return;
+      case 'confirm':
+        clearTimeout(flushTimer);
+        send({type:'delete',id:draft.id});
+        return;
       default: return;
     }
     draw();
@@ -1065,14 +1213,26 @@ function pageState(cache) {
 }
 
 function applyChange(cache, action) {
-  const data = action.item || {};
-  const now = Math.max(Date.now(), cache.lastSyncedAt + 1);
-  const id = action.type === 'save' ? data.id : action.id;
-  let item = id && cache.items.find(i => hasID(i) && i.id === id && !i.deletedAt);
-  if (id && !item) throw new Error(tr('This item is no longer available.', '这条记录已不存在。'));
-  if (action.type === 'save') {
-    const title = String(data.title || '').trim();
-    if (!title) throw new Error(tr('Enter a title.', '请输入标题。'));
+  const editing = action.type === 'draft' || action.type === 'save';
+  const id = editing ? action.item?.id : action.id;
+  let item = id && cache.items.find(i => hasID(i) && i.id === id);
+  const now = Math.max(Date.now(), cache.lastSyncedAt + 1, (item?.updatedAt || 0) + 1);
+  if (item?.deletedAt || (id && !item && !(editing && action.create && typeof id === 'string'))) {
+    throw new Error(tr('This item is no longer available.', '这条记录已不存在。'));
+  }
+  if (editing) {
+    // Only transmit modified fields from the form. A late title change must
+    // not restore an old copy of the body received before the last pull.
+    let data = action.item || {};
+    if (item && Array.isArray(action.fields)) {
+      if (!action.fields.length) return false;
+      const patch = { ...item };
+      for (const key of ['title','content','startDate','endDate','color','done']) {
+        if (action.fields.includes(key)) patch[key] = data[key];
+      }
+      data = patch;
+    }
+    const title = String(data.title || '');
     const type = item ? item.type : data.type === 'note' ? 'note' : 'task';
     const startDate = data.startDate || todayStr();
     const endDate = data.endDate || startDate;
@@ -1081,7 +1241,7 @@ function applyChange(cache, action) {
     }
     if (!item) {
       const sortOrder = activeItems(cache).reduce((min, i) => Math.min(min, i.sortOrder ?? 1000), 1000) - 100;
-      item = { id: uuid(), type, sortOrder, deletedAt: null };
+      item = { id: id || uuid(), type, sortOrder, deletedAt: null };
       cache.items.unshift(item);
     }
     Object.assign(item, {
@@ -1096,6 +1256,8 @@ function applyChange(cache, action) {
     throw new Error(tr('Unknown action.', '操作无效。'));
   }
   item.updatedAt = now;
+  cache.pending = [...new Set([...cache.pending, item.id])];
+  return true;
 }
 
 async function previewWidget(cache, family) {
@@ -1106,10 +1268,11 @@ async function previewWidget(cache, family) {
 }
 
 function commitAction(cache, action) {
-  const next = { ...cache, items: cache.items.map(item => hasID(item) ? { ...item } : item) };
-  applyChange(next, action);
+  const next = loadCache();
+  if (!applyChange(next, action)) return false;
   saveCache(next);
-  cache.items = next.items;
+  Object.assign(cache, next);
+  return true;
 }
 
 async function runNativeList(cache) {
@@ -1148,8 +1311,7 @@ async function runNativeList(cache) {
     form.addCancelAction(tr('Cancel', '取消'));
     if ((await form.presentAlert()) !== 0) return;
     const title = form.textFieldValue(0).trim();
-    if (title) return { type: 'save', item: { title } };
-    status = tr('Enter a task title.', '请输入任务标题。');
+    return { type: 'save', item: { title } };
   }
 
   function render(reload = true) {
@@ -1168,7 +1330,7 @@ async function runNativeList(cache) {
     table.addRow(controls);
     for (const task of tasks) {
       const row = new UITableRow();
-      row.addText((task.done ? '✓  ' : '○  ') + task.title);
+      row.addText((task.done ? '✓  ' : '○  ') + (task.title.trim() || tr('Untitled','无标题')));
       row.dismissOnSelect = false;
       row.onSelect = () => perform(() => ({ type: 'toggle', id: task.id }));
       table.addRow(row);
@@ -1210,39 +1372,69 @@ async function runInteractiveApp(cache, { action, id }) {
 
   let dismissed = false;
   const closed = view.present(false).then(() => { dismissed = true; return null; });
-  // Show the local week immediately. The page queues the first action during sync.
+  // Keep accepting local edits during uploads. Coalesce changes made during
+  // one request into the next request, and drain them before Script.complete().
+  let uploading, again = false;
+  function upload(full = false) {
+    if (!getCreds().token) return;
+    if (uploading) { again = true; return; }
+    uploading = (async () => {
+      do {
+        again = false;
+        await syncWithCloud(cache, 4, full);
+        full = false;
+      } while (again && cache.pending.length);
+    })().finally(() => { uploading = null; });
+  }
+  // A slow pull must not hold the editor's first local write behind a network
+  // timeout. Hand WebKit the cached state, then collect the result on a later tick.
+  let collecting = false;
+  async function pull(full) {
+    if (!uploading && !collecting) upload(full);
+    if (uploading) {
+      let deadline;
+      try {
+        await Promise.race([uploading, new Promise(resolve => {
+          deadline = Timer.schedule(150, false, () => resolve());
+        })]);
+      } finally { if (deadline) deadline.invalidate(); }
+    }
+    collecting = !!uploading;
+  }
   if (getCreds().token) {
-    const sync = await syncWithCloud(cache, 4);
-    if (dismissed) return;
-    if (sync.ok) {
-      const update = { type: 'sync', items: activeItems(cache) };
+    await pull(true);
+    if (!dismissed) {
+      const update = { type: 'sync', refreshing: collecting, items: activeItems(cache) };
       await view.evaluateJavaScript(`window.receive(${pageJSON(update)})`, false);
     }
   }
-  // Wait for user input or dismissal without polling or reloading the page.
-  while (true) {
+  while (!dismissed) {
     const action = await Promise.race([closed, view.evaluateJavaScript('window.nextAction(completion)', true)]);
     if (!action) break;
     let error = '';
     let changed = false;
     try {
-      if (action.type === 'account') await showAuthFlow(cache);
-      else if (action.type === 'preview') await previewWidget(cache, action.family);
+      if (action.type === 'sync') {
+        await pull(false);
+      } else if (action.type === 'account') {
+        if (uploading) await uploading;
+        await showAuthFlow(cache);
+      } else if (action.type === 'preview') await previewWidget(cache, action.family);
       else {
         // Commit locally before acknowledging the edit or attempting a network request.
-        commitAction(cache, action);
-        changed = true;
+        changed = commitAction(cache, action);
       }
     } catch (err) {
       error = err.message || String(err);
     }
-    const reply = { ...pageState(cache), error, type: action.type };
-    try {
-      await view.evaluateJavaScript(`window.receive(${pageJSON(reply)})`, false);
-    } finally {
-      if (changed) await syncWithCloud(cache);
-    }
+    if (changed) upload();
+    if (dismissed) break;
+    const removed = !!error && !!action.item?.id && cache.items.some(i => i?.id === action.item.id && i.deletedAt);
+    const reply = { ...pageState(cache), error, removed, type: action.type,
+      refreshing: action.type === 'sync' && collecting };
+    await view.evaluateJavaScript(`window.receive(${pageJSON(reply)})`, false);
   }
+  if (uploading) await uploading;
 }
 
 async function main() {
@@ -1261,7 +1453,108 @@ async function main() {
   Script.complete();
 }
 
-await main();
+// The installed launcher stays in place. Only the verified application body is
+// cached, so an update starts on the next launch and never launches recursively.
+async function momentumLaunch(version, builtin) {
+  const fm = FileManager.local();
+  let root;
+  try {
+    root = fm.joinPath(fm.libraryDirectory(), 'momentum-update-');
+  } catch {
+    return builtin();
+  }
+  const current = root + 'current';
+  const checked = root + 'checked';
+  const file = tag => root + tag + '.js';
+
+  function rank(tag) {
+    const parts = String(tag).slice(1).split('.').map(Number);
+    if (parts.length !== 3 || tag !== 'v' + parts.join('.') ||
+        !parts.every(n => Number.isInteger(n) && n >= 0 && n < 10000)) return -1;
+    return parts[0] * 1e8 + parts[1] * 1e4 + parts[2];
+  }
+
+  async function get(url) {
+    const request = new Request(url);
+    request.timeoutInterval = 8;
+    const text = await request.loadString();
+    if (request.response.statusCode !== 200) throw Error('Update request failed');
+    return text;
+  }
+
+  async function check(active) {
+    // Record attempts separately, including failed and offline requests.
+    const now = Date.now();
+    if (fm.fileExists(checked)) {
+      const age = now - Number(fm.readString(checked));
+      if (age >= 0 && age < 30 * 60 * 1000) return;
+    }
+    fm.writeString(checked, String(now));
+
+    const repo = 'MiJeffery/momentum';
+    const release = JSON.parse(await get('https://api.github.com/repos/' + repo + '/releases/latest'));
+    const tag = release.tag_name;
+    if (release.draft || release.prerelease || rank(tag) <= rank(active)) return;
+    const name = 'Momentum-iOS.scriptable';
+    const asset = release.assets.find(a => a.name === name);
+    if (!asset || !/^sha256:[0-9a-f]{64}$/.test(asset.digest) ||
+        !Number.isInteger(asset.size) || asset.size <= 0 || asset.size > 2000000) return;
+    const source = await get('https://github.com/' + repo + '/releases/download/' + tag + '/' + name);
+    if (source.length > asset.size) return;
+
+    // Digest the original UTF-8 bytes in a secure WebView context before parsing.
+    const view = new WebView();
+    await view.loadHTML('<meta charset=utf-8>', 'https://localhost/');
+    const data = Data.fromString(source).toBase64String();
+    const digest = await view.evaluateJavaScript(`
+      const bytes = Uint8Array.from(atob('${data}'), c => c.charCodeAt(0));
+      if (bytes.length !== ${asset.size}) completion('');
+      else void crypto.subtle.digest('SHA-256', bytes)
+        .then(hash => completion(Array.from(new Uint8Array(hash), b => b.toString(16).padStart(2, '0')).join('')))
+        .catch(() => completion(''));
+    `, true);
+    if (!digest || 'sha256:' + digest !== asset.digest) return;
+
+    const pkg = JSON.parse(source);
+    if (pkg.name !== 'Momentum' || typeof pkg.script !== 'string') return;
+    const end = pkg.script.indexOf('async function momentumLaunch(');
+    const body = pkg.script.slice(0, end);
+    if (end < 1000 || !body.includes('async function main()')) return;
+    const code = 'module.exports = async function () {\n' + body + '\nawait main();\n}';
+    const path = file(tag);
+    fm.writeString(path, code);
+    if (fm.readString(path) === code && typeof importModule(path) === 'function') {
+      fm.writeString(current, tag);
+    }
+  }
+
+  let run = builtin;
+  let active = version;
+  try {
+    const tag = fm.fileExists(current) && fm.readString(current);
+    if (rank(tag) > rank(version) && fm.fileExists(file(tag))) {
+      const cached = importModule(file(tag));
+      if (typeof cached === 'function') {
+        run = cached;
+        active = tag;
+      }
+    }
+  } catch {
+    // A missing or unreadable module must not prevent a local launch.
+  }
+  if (config.runsInApp && !config.runsInWidget) check(active).catch(() => {});
+  if (run !== builtin) {
+    try {
+      return await run();
+    } catch {
+      // A newer download may have completed while this version was open.
+      try { if (fm.readString(current) === active) fm.writeString(current, version); } catch {}
+    }
+  }
+  return builtin();
+}
+
+await momentumLaunch('v1.0.5', main);
 
 /*
 MIT License

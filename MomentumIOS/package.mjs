@@ -7,6 +7,11 @@ const js = readFileSync(source, 'utf8').replaceAll('\r\n', '\n');
 const header = js.match(/^\/\/ Variables used by Scriptable\.\n\/\/ [^\n]+\n\/\/ icon-color: ([\w-]+); icon-glyph: ([\w-]+);\n+/);
 if (!header) throw new Error('Missing Scriptable icon metadata in Momentum.js');
 
+const launcher = js.match(/^await momentumLaunch\('(v[0-9]+\.[0-9]+\.[0-9]+)', main\);$/m);
+if (!launcher || (process.argv.includes('--release') && launcher[1] !== process.env.RELEASE_TAG)) {
+  throw new Error('The embedded Momentum launcher version must match the release tag.');
+}
+
 const [, color, glyph] = header;
 const bundle = JSON.stringify({
   always_run_in_app: false,

@@ -41,10 +41,9 @@ enum SyncError: LocalizedError {
 final class SyncClient: Sendable {
     private let session: URLSession
 
-    init() {
-        let cfg = URLSessionConfiguration.default
-        cfg.timeoutIntervalForRequest = 15
-        self.session = URLSession(configuration: cfg)
+    init(configuration: URLSessionConfiguration = .default) {
+        configuration.timeoutIntervalForRequest = 15
+        self.session = URLSession(configuration: configuration)
     }
 
     private func buildURL(base: String, path: String) throws -> URL {
@@ -93,7 +92,7 @@ final class SyncClient: Sendable {
         if status == 401 {
             throw SyncError.unauthorized
         }
-        if status >= 400 {
+        guard (200..<300).contains(status) else {
             let apiErr = try? JSONDecoder().decode(APIErrorResponse.self, from: data)
             throw SyncError.serverError(apiErr?.error ?? "同步失败 (\(status))")
         }

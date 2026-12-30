@@ -1,23 +1,10 @@
 import SwiftUI
 
-private struct WeekRowFrameKey: PreferenceKey {
-    nonisolated(unsafe) static var defaultValue: [String: CGRect] = [:]
-    static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
-        value.merge(nextValue(), uniquingKeysWith: { $1 })
-    }
-}
-
 private struct WeekRowViewportKey: PreferenceKey {
     nonisolated(unsafe) static var defaultValue: [String: CGRect] = [:]
     static func reduce(value: inout [String: CGRect], nextValue: () -> [String: CGRect]) {
         value.merge(nextValue(), uniquingKeysWith: { $1 })
     }
-}
-
-private enum MonthDragSession {
-    case bar(taskId: String, mode: BarDragMode, originDate: String, origStart: String, origEnd: String, dragged: Bool)
-    case emptyPending(anchorDate: String)
-    case creating(taskId: String, anchorDate: String)
 }
 
 struct MonthStreamView: View {
@@ -27,13 +14,14 @@ struct MonthStreamView: View {
     @State private var weekCount: Int = 52
     @State private var visibleMonthAnchorDate: String = DateHelper.today()
 
-    // Inner scroll-content coordinates (100% invariant while scrolling!)
-    @State private var weekContentFrames: [String: CGRect] = [:]
+    // All hit tests share the viewport coordinate space, even as weeks are added.
+    @State private var weekFrames: [String: CGRect] = [:]
     @State private var barHitBoxes: [BarHitBox] = []
-    @State private var gridWidth: CGFloat = 600
+    @State private var viewport: CGSize = .zero
 
-    // Unified single-gesture drag session (never drops across weeks or months!)
-    @State private var dragSession: MonthDragSession? = nil
+    @State private var dragSession: CalendarDragSession?
+    @State private var arrival: CalendarArrival?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var lastClickId: String? = nil
     @State private var lastClickTime: Date = .distantPast
     @State private var didInitialScroll = false
@@ -42,14 +30,6 @@ struct MonthStreamView: View {
 
     private var weekStarts: [String] {
         (0..<weekCount).map { DateHelper.addDays(streamStartMonday, $0 * 7) }
-    }
-
-    private var activeDraggingTaskId: String? {
-        switch dragSession {
-        case .bar(let taskId, _, _, _, _, let dragged): return dragged ? taskId : nil
-        case .creating(let taskId, _): return taskId
-        default: return nil
-        }
     }
 
     var body: some View {
@@ -116,16 +96,13 @@ struct MonthStreamView: View {
                                         today: today,
                                         store: store,
                                         colWidth: max(1, outerGeo.size.width / 7.0),
-                                        draggingTaskId: activeDraggingTaskId
+                                        draggingTaskId: dragSession?.movingTask,
+                                        selection: dragSession?.selection, arrival: arrival
                                     )
                                     .id(weekStart)
                                     .background(
                                         GeometryReader { rowGeo in
                                             Color.clear
-                                                .preference(
-                                                    key: WeekRowFrameKey.self,
-                                                    value: [weekStart: rowGeo.frame(in: .named("monthContent"))]
-                                                )
                                                 .preference(
                                                     key: WeekRowViewportKey.self,
                                                     value: [weekStart: rowGeo.frame(in: .named("monthViewport"))]
@@ -139,13 +116,12 @@ struct MonthStreamView: View {
                                     }
                                 }
                             }
-                            .coordinateSpace(name: "monthContent")
                             .contentShape(Rectangle())
                             .gesture(unifiedMonthDragGesture())
                         }
                         .coordinateSpace(name: "monthViewport")
                         .onAppear {
-                            gridWidth = outerGeo.size.width
+                            viewport = outerGeo.size
                             if !didInitialScroll {
                                 let anchorWeek = DateHelper.addDays(DateHelper.mondayOf(today), -2 * 7)
                                 proxy.scrollTo(anchorWeek, anchor: .top)
@@ -155,16 +131,12 @@ struct MonthStreamView: View {
                                 }
                             }
                         }
-                        .onChange(of: outerGeo.size.width) { _, newW in
-                            gridWidth = newW
-                        }
-                        .onPreferenceChange(WeekRowFrameKey.self) { frames in
-                            weekContentFrames = frames
-                        }
+                        .onChange(of: outerGeo.size) { _, size in viewport = size }
                         .onPreferenceChange(BarHitBoxKey.self) { boxes in
                             barHitBoxes = boxes
                         }
                         .onPreferenceChange(WeekRowViewportKey.self) { vpFrames in
+                            weekFrames = vpFrames
                             updateVisibleMonthLabel(vpFrames: vpFrames, viewportHeight: outerGeo.size.height)
                         }
                     }
@@ -178,13 +150,25 @@ struct MonthStreamView: View {
                 .padding(.horizontal, 14)
                 .padding(.bottom, 14)
             }
+            .task(id: arrival?.id) {
+                guard let newTask = arrival else { return }
+                let week = DateHelper.mondayOf(newTask.selection.end)
+                // Reveal a clipped first lane without moving an already visible week.
+                if let row = weekFrames[week], row.minY + 30 < 0 || row.minY + 52 > viewport.height {
+                    withAnimation(reduceMotion ? nil : .easeOut(duration: 0.36)) {
+                        proxy.scrollTo(week, anchor: .top)
+                    }
+                }
+                do { try await Task.sleep(for: .seconds(1.2)) } catch { return }
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.25)) { arrival = nil }
+            }
         }
     }
 
     // MARK: - Container-Level Unified Drag / Click / Resize / Reorder Engine
 
     private func unifiedMonthDragGesture() -> some Gesture {
-        DragGesture(minimumDistance: 0, coordinateSpace: .named("monthContent"))
+        DragGesture(minimumDistance: 0, coordinateSpace: .named("monthViewport"))
             .onChanged { value in
                 if dragSession == nil {
                     beginSession(at: value.startLocation)
@@ -197,7 +181,7 @@ struct MonthStreamView: View {
     }
 
     private func beginSession(at startPoint: CGPoint) {
-        // 1. Hit-test rendered bars first (exact bounding box in monthContent coordinates!)
+        // Hit-test the rendered task bars before the empty day cells.
         if let hitBar = barHitBoxes.last(where: { $0.rect.contains(startPoint) }),
            let task = store.items.first(where: { $0.id == hitBar.taskId }) {
             let canResize = hitBar.rect.width >= 42
@@ -292,28 +276,29 @@ struct MonthStreamView: View {
             }
 
         case .emptyPending(let anchorDate):
-            // Require deliberate drag (>= 18pt) so stray clicks never spawn accidental "无标题" tasks!
-            guard dist >= 18, let hit = dateAt(point: value.location) else { return }
-            let s = anchorDate <= hit.date ? anchorDate : hit.date
-            let e = anchorDate <= hit.date ? hit.date : anchorDate
-            let created = store.createNewItem(startDate: s, endDate: e)
-            dragSession = .creating(taskId: created.id, anchorDate: anchorDate)
-
-        case .creating(let taskId, let anchorDate):
-            guard let hit = dateAt(point: value.location) else { return }
-            let s = anchorDate <= hit.date ? anchorDate : hit.date
-            let e = anchorDate <= hit.date ? hit.date : anchorDate
-            if let existing = store.items.first(where: { $0.id == taskId }),
-               (existing.startDate != s || existing.endDate != e) {
-                store.updateItem(taskId) {
-                    $0.startDate = s
-                    $0.endDate = e
-                }
-            }
+            guard dist >= 18 else { return }
+            updateSelection(anchor: anchorDate, previous: anchorDate, point: value.location)
+        case .selecting(let draft):
+            updateSelection(anchor: draft.anchor, previous: draft.end, point: value.location)
         }
     }
 
+    private func updateSelection(anchor: String, previous: String, point: CGPoint) {
+        guard let hit = CalendarSelection.monthHit(point, frames: weekFrames, viewport: viewport,
+                                                   previousDate: previous) else { return }
+        dragSession = .selecting(CalendarSelection(anchor: anchor, end: hit.date,
+                                                   pointerY: point.y - hit.rect.minY))
+    }
+
     private func endSession(value: DragGesture.Value) {
+        if case .selecting(let draft) = dragSession {
+            lastClickId = nil
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.36)) {
+                dragSession = nil
+                arrival = draft.commit(to: store)
+            }
+            return
+        }
         defer { dragSession = nil }
         guard let session = dragSession else { return }
 
@@ -334,14 +319,7 @@ struct MonthStreamView: View {
     }
 
     private func dateAt(point: CGPoint) -> (date: String, weekStart: String, rect: CGRect)? {
-        let colW = max(1, gridWidth / 7.0)
-        let col = max(0, min(6, Int(floor(point.x / colW))))
-        for (wStart, rect) in weekContentFrames {
-            if point.y >= rect.minY && point.y <= rect.maxY {
-                return (DateHelper.addDays(wStart, col), wStart, rect)
-            }
-        }
-        return nil
+        CalendarSelection.monthHit(point, frames: weekFrames, viewport: viewport)
     }
 
     private func updateVisibleMonthLabel(vpFrames: [String: CGRect], viewportHeight: CGFloat) {
@@ -385,6 +363,8 @@ private struct MonthWeekRowView: View {
     @Bindable var store: AppStore
     let colWidth: CGFloat
     let draggingTaskId: String?
+    let selection: CalendarSelection?
+    let arrival: CalendarArrival?
 
     private var weekDays: [String] {
         DateHelper.weekDays(starting: weekStart)
@@ -469,8 +449,10 @@ private struct MonthWeekRowView: View {
                                 isDragging: draggingTaskId == seg.task.id,
                                 compact: true,
                                 colWidth: colWidth,
-                                coordinateSpaceName: "monthContent",
-                                untitledText: store.l10n.untitled
+                                coordinateSpaceName: "monthViewport",
+                                untitledText: store.l10n.untitled,
+                                arrivalOffset: arrival?.id == seg.task.id
+                                    ? arrival?.selection.offset(compact: true, height: rowHeight) : nil
                             )
                         }
                     }
@@ -480,6 +462,13 @@ private struct MonthWeekRowView: View {
             .padding(.top, 30)
         }
         .frame(height: rowHeight)
+        .overlay(alignment: .topLeading) {
+            CalendarSelectionPreview(
+                selection: selection, weekStart: weekStart, colWidth: colWidth,
+                height: rowHeight, compact: true,
+                itemCount: store.items.count, chinese: store.l10n.zh
+            )
+        }
     }
 }
 

@@ -219,17 +219,20 @@ struct NotesListView: View {
                     ForEach(notes) { note in
                         let isSelected = store.selectedId == note.id
                         let isDragging = draggingId == note.id
-                        HStack {
-                            Text(note.title.isEmpty ? store.l10n.untitled : note.title)
+                        let title = note.title.isEmpty ? store.l10n.untitled : note.title
+                        HStack(spacing: 8) {
+                            Text(title)
                                 .font(.system(size: 13.5, weight: .medium))
                                 .lineLimit(1)
-                            Spacer()
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .help(title)
                             Text(DateHelper.shortMD(note.startDate))
                                 .font(.system(size: 11.5))
                                 .monospacedDigit()
                                 .foregroundStyle(.secondary)
+                                .fixedSize()
                         }
-                        .padding(.horizontal, 14)
+                        .padding(.horizontal, 10)
                         .padding(.vertical, 10)
                         .background(
                             RoundedRectangle(cornerRadius: 10, style: .continuous)

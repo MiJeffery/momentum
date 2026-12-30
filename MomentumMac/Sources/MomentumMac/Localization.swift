@@ -124,7 +124,7 @@ struct L10n {
     var serverLabel: String { zh ? "服务" : "Server" }
     var cloudAddressLabel: String { zh ? "云端地址" : "Endpoint" }
     var autoSyncLabel: String { zh ? "自动同步" : "Auto Sync" }
-    var autoSyncValue: String { zh ? "已开启（实时 + 每 20 秒）" : "On (live + every 20s)" }
+    var autoSyncValue: String { zh ? "编辑时每秒上传，前台每 4 秒检查" : "1s while editing · 4s while active" }
     var lastSyncedLabel: String { zh ? "最近同步" : "Last Synced" }
     var languageLabel: String { zh ? "语言" : "Language" }
     var emailPlaceholder: String { zh ? "邮箱" : "Email" }

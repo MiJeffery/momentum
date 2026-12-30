@@ -150,21 +150,25 @@ struct ContentView: View {
             .background(.ultraThinMaterial)
             .overlay(alignment: .bottom) { Divider() }
 
-            // Clean Two-Pane Split
-            HSplitView {
-                leftPane
-                    .frame(minWidth: 420, idealWidth: 640, maxWidth: .infinity, maxHeight: .infinity)
-                    .background(Color(nsColor: .windowBackgroundColor))
+            if store.viewMode == .notes {
+                NotesSplitView(store: store)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                HSplitView {
+                    calendarPane
+                        .frame(minWidth: 420, idealWidth: 640, maxWidth: .infinity, maxHeight: .infinity)
+                        .background(Color(nsColor: .windowBackgroundColor))
 
-                TyporaEditorView(store: store)
-                    .frame(minWidth: 340, idealWidth: 440, maxWidth: 640, maxHeight: .infinity)
+                    TyporaEditorView(store: store)
+                        .frame(minWidth: 340, idealWidth: 440, maxWidth: 640, maxHeight: .infinity)
+                }
             }
         }
         .ignoresSafeArea(.container, edges: .top)
     }
 
     @ViewBuilder
-    private var leftPane: some View {
+    private var calendarPane: some View {
         switch store.viewMode {
         case .day:
             DayListView(store: store)
@@ -173,7 +177,7 @@ struct ContentView: View {
         case .month:
             MonthStreamView(store: store)
         case .notes:
-            NotesListView(store: store)
+            EmptyView()
         }
     }
 
@@ -194,4 +198,33 @@ struct ContentView: View {
         case .localOnly: return store.l10n.clickToSignInTooltip
         }
     }
+}
+
+private struct NotesSplitView: NSViewControllerRepresentable {
+    let store: AppStore
+
+    func makeNSViewController(context: Context) -> NSSplitViewController {
+        let listHost = NSHostingController(rootView: NotesListView(store: store)
+            .background(Color(nsColor: .windowBackgroundColor)))
+        let editorHost = NSHostingController(rootView: TyporaEditorView(store: store))
+        // Let the split items size the panes independently of note titles and editor content.
+        listHost.sizingOptions = []
+        editorHost.sizingOptions = []
+        listHost.view.frame.size.width = 232
+
+        let list = NSSplitViewItem(viewController: listHost)
+        list.minimumThickness = 172
+        list.maximumThickness = 340
+        list.holdingPriority = .init(260) // Keep the list steady when resizing the window.
+        let editor = NSSplitViewItem(viewController: editorHost)
+        editor.minimumThickness = 440
+
+        let controller = NSSplitViewController()
+        controller.splitViewItems = [list, editor]
+        controller.splitView.autosaveName = "Momentum.NotesSplit"
+        return controller
+    }
+
+    // Both hosted views observe the same AppStore directly.
+    func updateNSViewController(_ controller: NSSplitViewController, context: Context) {}
 }

@@ -18,12 +18,55 @@ function localCache(...items) {
 
 function createPage() {
   const elements = {
-    app: {}, agenda: {}, notice: {}, content: {}, checks: {}, name: { focus() {} },
-    sheet: { open: false, close() { this.open = false; }, showModal() { this.open = true; } }
+    app: {}, agenda: {}, notice: {}, checks: {}, formError: {},
+    sheet: {
+      open: false,
+      close() { this.open = false; },
+      showModal() {
+        this.open = true;
+        for (const [, id, value] of this.innerHTML.matchAll(/<input id="(\w+)"[^>]* value="([^"]*)"/g)) {
+          elements[id].value = value;
+        }
+      },
+      querySelectorAll() { return []; },
+      querySelector() { return {}; }
+    }
   };
   const handlers = {};
-  return vm.createContext({
-    elements, handlers, window: { scrollTo() {} }, setTimeout() {}, clearTimeout() {},
+  // Advance the page's real throttle and polling callbacks without wall-clock sleeps.
+  let now = 0;
+  const timers = new Set();
+  function schedule(fn, delay, repeat = false) {
+    const timer = { fn, at: now + delay, repeat: repeat ? delay : 0 };
+    timers.add(timer);
+    return timer;
+  }
+  const page = vm.createContext({
+    elements, handlers, window: { scrollTo() {} },
+    setTimeout: schedule, clearTimeout: timer => timers.delete(timer),
+    setInterval: (fn, delay) => schedule(fn, delay, true),
+    advance(ms) {
+      const end = now + ms;
+      while (timers.size) {
+        const timer = [...timers].sort((a, b) => a.at - b.at)[0];
+        if (timer.at > end) break;
+        now = timer.at;
+        if (timer.repeat) timer.at += timer.repeat;
+        else timers.delete(timer);
+        timer.fn();
+      }
+      now = end;
+    },
+    tap(dataset) {
+      handlers.click({ target: { closest: () => ({ dataset }) }, clientX: 50, clientY: 100 });
+    },
+    input(id, value) {
+      const target = elements[id];
+      target.focus();
+      target.value = value;
+      target.setSelectionRange(value.length, value.length);
+      handlers.input({ target });
+    },
     document: {
       documentElement: {},
       querySelectorAll: () => elements.app.innerHTML.match(/data-cell="/g) || [],
@@ -31,13 +74,29 @@ function createPage() {
       addEventListener: (key, fn) => { handlers[key] = fn; }
     }
   });
+  for (const id of ['name', 'content', 'start', 'end']) {
+    elements[id] = {
+      id, value: '',
+      focus() { page.document.activeElement = this; },
+      setSelectionRange(start, end) { this.selectionStart = start; this.selectionEnd = end; }
+    };
+  }
+  return page;
+}
+
+function nextAction(page) {
+  let queued;
+  page.window.nextAction(action => { queued = action; });
+  assert.ok(queued, 'Expected an editor action');
+  return queued;
 }
 
 // Each run has a fresh Scriptable environment. Only the in-memory files can persist.
 async function run({
   files = new Map(), signedIn = false, offline = false, missingDirectory = false,
   family, name = 'Momentum', language = 'en', actions = [], queryParameters = {}, clock = Date,
-  preferences = new Map(), choices = [], webFailure, onTable, remoteItems = [{ ...task }]
+  preferences = new Map(), choices = [], webFailure, onTable, remoteItems = [{ ...task }],
+  onPresent, onRequest, slowPull = false
 } = {}) {
   const requests = [];
   const labels = [];
@@ -88,7 +147,7 @@ async function run({
   const Timer = {
     schedule(ms, repeats, callback) {
       result.timeout = ms;
-      if (webFailure === 'hang') queueMicrotask(callback);
+      if (webFailure === 'hang' || (slowPull && ms === 150)) queueMicrotask(callback);
       return { invalidate() { result.timerCleared = true; } };
     }
   };
@@ -120,6 +179,7 @@ async function run({
       requests.push(this);
       if (offline) throw new Error('offline');
       this.response = { statusCode: 200 };
+      if (onRequest) return onRequest(JSON.parse(this.body), requests.length, this);
       return { serverTime: 15, items: remoteItems };
     }
   }
@@ -141,12 +201,16 @@ async function run({
     present() {
       result.events.push('present');
       assert.ok(this.page.window.momentumReady);
+      if (onPresent) onPresent(this.page);
       return new Promise(resolve => { this.close = resolve; });
     }
     async evaluateJavaScript(code, useCallback) {
       if (useCallback) {
         assert.match(code, /nextAction/);
-        if (queue.length) return queue.shift();
+        if (queue.length) {
+          const action = queue.shift();
+          return typeof action === 'function' ? action(this.page) : action;
+        }
         this.close();
         return null;
       }
@@ -404,6 +468,204 @@ test('sync includes authorization when the headers getter returns a copy', async
   assert.equal(JSON.parse(files.get(cachePath)).lastSyncedAt, 15);
 });
 
+test('a new note uploads immediately, then throttles continuous typing without pressing Done', async () => {
+  const files = new Map();
+  const { requests, replies } = await run({
+    files, signedIn: true, remoteItems: [], clock: WidgetDate,
+    actions: [
+      page => {
+        page.tap({ mode: 'notes' });
+        page.tap({ action: 'new' });
+        return nextAction(page);
+      },
+      page => {
+        let action;
+        page.window.nextAction(value => { action = value; });
+        for (const title of ['M', 'Mo', 'Mom', 'Mome', 'Momen']) {
+          page.input('name', title);
+          page.advance(90);
+          if (title !== 'Momen') assert.equal(action, undefined);
+        }
+        assert.equal(action.item.title, 'Momen');
+        return action;
+      },
+      page => {
+        page.input('name', 'Momentum');
+        page.input('content', '没有写完的');
+        page.advance(450);
+        assert.equal(page.elements.sheet.open, true);
+        return nextAction(page);
+      }
+    ]
+  });
+  assert.deepEqual(replies.map(r => r.type), ['sync', 'draft', 'draft', 'draft']);
+  const changes = requests.flatMap(r => JSON.parse(r.body).changes);
+  assert.deepEqual(changes.map(i => [i.title, i.content]), [
+    ['', ''], ['Momen', ''], ['Momentum', '没有写完的']
+  ]);
+  assert.ok(changes.every(i => i.type === 'note' && i.id === changes[0].id));
+  const { items, pending } = JSON.parse(files.get(cachePath));
+  assert.deepEqual(items, changes.slice(-1));
+  assert.deepEqual(pending, []);
+});
+
+test('a launch pull preserves dirty, queued and in-flight fields of an open editor', async () => {
+  const files = localCache({ ...task, color: 'blue' });
+  const remote = { ...task, title: 'Mac title', content: 'Mac body', updatedAt: 20, color: 'blue' };
+  const { requests } = await run({
+    files, signedIn: true, queryParameters: { action: 'item', id: task.id },
+    onPresent(page) {
+      page.input('name', '正在输入');
+      page.advance(450);
+      page.input('content', '本地正文');
+    },
+    onRequest: ({ changes }, n) => ({ items: n === 1 ? [remote] : changes, serverTime: 100000 + n }),
+    actions: [
+      page => {
+        const { name, content, sheet } = page.elements;
+        assert.equal(sheet.open, true);
+        assert.equal(name.value, '正在输入');
+        assert.equal(content.value, '本地正文');
+        const queued = nextAction(page);
+        assert.deepEqual([...queued.fields], ['title']);
+        page.window.receive({ type: 'sync', items: [{ ...remote, title: 'Incoming edit' }] });
+        assert.equal(name.value, '正在输入');
+        assert.equal(content.value, '本地正文');
+        return queued;
+      },
+      page => {
+        page.advance(450);
+        assert.equal(page.elements.content.value, '本地正文');
+        return nextAction(page);
+      }
+    ]
+  });
+  const uploads = requests.map(r => JSON.parse(r.body));
+  assert.equal(uploads[0].lastSyncedAt, 0);
+  assert.equal(uploads[1].lastSyncedAt, 70001);
+  assert.equal(uploads[1].changes[0].content, 'Mac body');
+  const { items: [saved] } = JSON.parse(files.get(cachePath));
+  assert.equal(saved.title, '正在输入');
+  assert.equal(saved.content, '本地正文');
+});
+
+test('polling in an open editor updates untouched fields and preserves text mid-keystroke', async () => {
+  const files = localCache(task);
+  const { requests } = await run({
+    files, signedIn: true, clock: WidgetDate, queryParameters: { action: 'item', id: task.id },
+    onPresent(page) { page.input('name', 'Local title'); },
+    onRequest({ changes }, n) {
+      if (n === 1) return { items: [{ ...task, content: 'Remote body', updatedAt: 20 }], serverTime: 100000 };
+      if (n === 3) return {
+        items: [{ ...task, title: 'Remote revision', updatedAt: WidgetDate.now() + 1000 }], serverTime: 110000
+      };
+      return { items: changes, serverTime: 100000 };
+    },
+    actions: [
+      page => {
+        assert.equal(page.elements.name.value, 'Local title');
+        assert.equal(page.elements.content.value, 'Remote body');
+        page.advance(450);
+        return nextAction(page);
+      },
+      async page => {
+        await new Promise(resolve => setImmediate(resolve));
+        page.advance(3450);
+        page.input('content', '正在输入');
+        page.advance(100);
+        const poll = nextAction(page);
+        assert.equal(poll.type, 'sync');
+        return poll;
+      },
+      page => {
+        const { name, content, sheet } = page.elements;
+        assert.ok(sheet.open);
+        assert.equal(name.value, 'Remote revision');
+        assert.equal(content.value, '正在输入');
+        page.advance(350);
+        return nextAction(page);
+      }
+    ]
+  });
+  assert.equal(JSON.parse(requests[2].body).lastSyncedAt, 70000);
+  const { items: [saved] } = JSON.parse(files.get(cachePath));
+  assert.equal(saved.title, 'Remote revision');
+  assert.equal(saved.content, '正在输入');
+});
+
+test('offline drafts survive relaunch and HTTP or malformed responses cannot acknowledge them', async () => {
+  const files = new Map();
+  const draft = { ...task, title: 'Unfinished', content: 'Still offline' };
+  await run({ files, signedIn: true, offline: true, actions: [
+    { type: 'draft', item: draft, create: true, fields: ['title', 'content'] }
+  ] });
+  const stored = JSON.parse(files.get(cachePath));
+  assert.deepEqual(stored.pending, [draft.id]);
+  for (const onRequest of [
+    (_body, _n, request) => { request.response.statusCode = 503; return { items: [], serverTime: 100 }; },
+    () => ({ items: [], serverTime: 'invalid' }),
+    () => ({ items: null, serverTime: 100 }),
+    () => { throw new Error('Timed out'); }
+  ]) {
+    const { requests, html } = await run({ files, signedIn: true, onRequest });
+    assert.ok(html.includes(draft.title));
+    assert.deepEqual(JSON.parse(requests[0].body).changes, stored.items);
+    assert.deepEqual(JSON.parse(files.get(cachePath)), stored);
+  }
+  const { requests } = await run({ files, signedIn: true, remoteItems: [] });
+  assert.deepEqual(JSON.parse(requests[0].body).changes, stored.items);
+  assert.deepEqual(JSON.parse(files.get(cachePath)).pending, []);
+  const again = await run({ files, signedIn: true, remoteItems: [] });
+  assert.deepEqual(JSON.parse(again.requests[0].body).changes, []);
+});
+
+test('a full pull repairs a missed local tombstone and rejects edits to a remotely deleted task', async () => {
+  const deleted = { ...task, deletedAt: 20, updatedAt: 20 };
+  const other = { ...task, id: 'other' };
+  const files = new Map([[cachePath, JSON.stringify({ items: [deleted, other], lastSyncedAt: 90000 })]]);
+  const { requests, replies } = await run({
+    files, signedIn: true,
+    remoteItems: [task, { ...other, deletedAt: 30, updatedAt: 30 }],
+    actions: [{ type: 'sync' }, { type: 'draft', item: { ...other, title: 'Stale' }, fields: ['title'] }]
+  });
+  assert.deepEqual(JSON.parse(requests[0].body), { lastSyncedAt: 0, changes: [] });
+  assert.deepEqual(JSON.parse(requests[1].body).changes, [deleted]);
+  assert.ok(replies.at(-1).error);
+  const { items, pending } = JSON.parse(files.get(cachePath));
+  assert.ok(items.every(i => i.deletedAt));
+  assert.deepEqual(pending, []);
+});
+
+test('a delayed upload cannot acknowledge a newer edit even when serverTime jumps ahead', async () => {
+  const files = new Map();
+  let release;
+  const delayed = new Promise(resolve => { release = resolve; });
+  const draft = title => ({ type: 'draft', item: { ...task, title }, fields: ['title'] });
+  const { requests } = await run({
+    files, signedIn: true, clock: WidgetDate,
+    async onRequest({ changes }, n) {
+      if (n === 1) return { items: [task], serverTime: 90000 };
+      if (n === 2) await delayed;
+      if (n === 3) throw new Error('Connection lost');
+      return { items: changes, serverTime: WidgetDate.now() + 50000 };
+    },
+    actions: [
+      draft('First'), draft('Second'), draft('Third'),
+      () => { release(); return { type: 'sync' }; }
+    ]
+  });
+  const uploads = requests.slice(1).map(r => JSON.parse(r.body).changes[0]);
+  assert.deepEqual(uploads.map(i => i.title), ['First', 'Third']);
+  assert.ok(uploads[1].updatedAt > uploads[0].updatedAt);
+  const saved = JSON.parse(files.get(cachePath));
+  assert.deepEqual(saved.items, [uploads[1]]);
+  assert.deepEqual(saved.pending, [task.id]);
+  assert.ok(saved.lastSyncedAt > saved.items[0].updatedAt);
+  const restarted = await run({ files, signedIn: true, remoteItems: [] });
+  assert.deepEqual(JSON.parse(restarted.requests[0].body).changes, [uploads[1]]);
+  assert.deepEqual(JSON.parse(files.get(cachePath)).pending, []);
+});
+
 test('the medium widget renders a synced checklist online and from local cache offline', async () => {
   const files = new Map();
   for (const offline of [false, true]) {
@@ -484,12 +746,12 @@ class WidgetDate extends Date {
   constructor(...args) { super(...(args.length ? args : [WidgetDate.now()])); }
 }
 
-test('large widget aligns single-day and multi-day bars and labels date ranges without titles', async () => {
-  const wed = { ...task, id: 'wed', startDate: '2026-12-30', endDate: '2026-12-30' };
-  const span = { ...wed, id: 'span', startDate: '2026-12-29', title: 'Study' };
-  for (const title of ['Study', '']) {
-    const files = localCache(wed, { ...span, title });
-    const { bars, weekText } = await run({ family: 'large', files, clock: WidgetDate });
+const wed = { ...task, id: 'wed', title: 'Call', startDate: '2026-12-30', endDate: '2026-12-30' };
+
+test('large widget labels single-day and multi-day bars and keeps date ranges in the list', async () => {
+  for (const title of ['  Study  ', '']) {
+    const files = localCache(wed, { ...wed, id: 'span', startDate: '2026-12-29', title, content: '- [ ] Draft' });
+    const { bars, weekText, stackText } = await run({ family: 'large', files, clock: WidgetDate });
     assert.equal(bars.length, 2);
     assert.ok(bars.every(bar => bar.height === 27 && bar.y >= 68));
     const single = bars.find(bar => bar.width <= 50);
@@ -497,10 +759,45 @@ test('large widget aligns single-day and multi-day bars and labels date ranges w
     assert.ok(single && single.x >= 100 && single.x + single.width <= 150);
     assert.ok(multi && multi.x >= 50 && multi.x < 100 && multi.x + multi.width <= 150);
     const captions = weekText.filter(({ rect }) => rect.y >= 68);
-    assert.deepEqual(captions.map(entry => entry.text), [title || '12/29-12/30']);
-    const [caption] = captions;
-    assert.ok(caption.rect.y >= multi.y && caption.rect.y < multi.y + multi.height);
-    assert.ok(caption.rect.x >= multi.x && caption.rect.x + caption.rect.width <= multi.x + multi.width);
+    assert.deepEqual(captions.map(entry => entry.text), ['Call', title.trim() || 'Draft']);
+    assert.ok(stackText.includes('12/29–12/30') && stackText.includes('0/1'));
+    captions.forEach(({ rect, centered }, i) => {
+      const bar = bars[i];
+      assert.ok(centered);
+      assert.ok(rect.y >= bar.y && rect.y + rect.height <= bar.y + bar.height);
+      assert.ok(rect.x >= bar.x && rect.x + rect.width <= bar.x + bar.width);
+    });
+  }
+});
+
+test('widget titles prefer explicit text, then a plain first line, then a localized placeholder', async () => {
+  for (const [language, title, content, expected] of [
+    ['en', '  Call  ', 'Different body', 'Call'],
+    ['zh', ' ', '\n## 12/30\n> - [x] **会议**\n下一行', '会议'],
+    ['en', '', '\n### Plan\nsecond line', 'Plan'],
+    ['en', ' ', ' \n## 12/30\n', 'Untitled'],
+    ['zh', '', '', '无标题']
+  ]) {
+    for (const family of families) {
+      const files = localCache({ ...wed, title, content });
+      const { stackText, weekText } = await run({ family, files, language, clock: WidgetDate });
+      assert.ok(stackText.includes(expected), family + ' ' + expected);
+      if (family === 'large') assert.equal(weekText.find(({ rect }) => rect.y >= 68).text, expected);
+    }
+  }
+});
+
+test('long widget bar titles shorten by glyph without shortening the task list', async () => {
+  for (const [language, title, first] of [
+    ['zh', 'Plan international review', 'Plan'],
+    ['en', '用户测试和协调会议', '用户'],
+    ['en', '👩‍💻开发评审和会议', '👩‍💻']
+  ]) {
+    const files = localCache({ ...wed, title });
+    const { stackText, weekText } = await run({ family: 'large', files, language, clock: WidgetDate });
+    const caption = weekText.find(({ rect }) => rect.y >= 68).text;
+    assert.ok(caption.startsWith(first) && caption.endsWith('…'), caption);
+    assert.ok(stackText.includes(title));
   }
 });
 
@@ -510,10 +807,14 @@ test('the large widget uses compact lanes for more than three tasks', async () =
     const files = localCache(...tasks.slice(0, count));
     const { bars, weekText } = await run({ family: 'large', files });
     assert.equal(bars.length, 3);
+    const captions = weekText.filter(({ rect }) => rect.y >= 68);
+    assert.equal(captions.length, bars.length);
     const bottom = Math.max(...weekText.filter(({ rect }) => rect.y < 68).map(({ rect }) => rect.y + rect.height));
     assert.ok(bars[0].y >= bottom);
     bars.forEach((bar, i) => {
       assert.equal(bar.height, count > 3 ? 15 : 27);
+      const { rect } = captions[i];
+      assert.ok(rect.y >= bar.y && rect.y + rect.height <= bar.y + bar.height);
       if (count > 3) assert.equal(bar.y, bars[0].y + i * 20);
     });
   }
@@ -555,32 +856,84 @@ test('damaged caches move to a single backup before the next successful sync', a
 
 // Execute the actual embedded calendar with just the DOM surface used by this flow.
 test('the week grid selects on one tap and drafts one single-day task on a second tap', async () => {
-  const { html } = await run();
-  const page = createPage();
-  const { elements, handlers } = page;
-  vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], page);
-  const tap = dataset => handlers.click({ target: { closest: () => ({ dataset }) }, clientX: 50, clientY: 100 });
-  const cells = [...elements.app.innerHTML.matchAll(/data-cell="([0-9-]+)"/g)].map(match => match[1]);
-  assert.equal(cells.length, 7);
-  tap({ cell: cells[3] });
-  tap({ cell: cells[4] });
-  assert.equal(elements.sheet.open, false);
-  tap({ cell: cells[4] });
-  assert.equal(elements.sheet.open, true);
-  elements.name.value = 'Unsaved';
-  page.window.receive({ type: 'sync', items: [task] });
-  assert.equal(elements.sheet.open, true);
-  assert.equal(elements.name.value, 'Unsaved');
-  for (const field of ['start', 'end']) {
-    assert.ok(elements.sheet.innerHTML.includes(`id="${field}" type="date" value="${cells[4]}"`));
-  }
-  tap({ action: 'close' });
-  tap({ mode: 'month' });
-  assert.ok(elements.app.innerHTML.includes('class="panel month"'));
-  tap({ action: 'widgets' });
-  tap({ preview: 'large' });
-  let request;
-  page.window.nextAction(value => { request = value; });
-  assert.equal(request.type, 'preview');
-  assert.equal(request.family, 'large');
+  const files = new Map();
+  const { replies, previews } = await run({ files, actions: [
+    page => {
+      const { elements, tap } = page;
+      const cells = [...elements.app.innerHTML.matchAll(/data-cell="([0-9-]+)"/g)].map(match => match[1]);
+      assert.equal(cells.length, 7);
+      tap({ cell: cells[3] });
+      tap({ cell: cells[4] });
+      assert.equal(elements.sheet.open, false);
+      tap({ cell: cells[4] });
+      assert.equal(elements.sheet.open, true);
+      const draft = nextAction(page);
+      assert.ok(draft.create && draft.item.id);
+      assert.equal(draft.item.title, '');
+      assert.equal(draft.item.content, '');
+      for (const key of ['startDate', 'endDate']) assert.equal(draft.item[key], cells[4]);
+      return draft;
+    },
+    page => {
+      assert.equal(page.elements.sheet.open, true);
+      page.input('name', 'Follow-up');
+      page.tap({ action: 'save' });
+      return nextAction(page);
+    },
+    page => {
+      assert.equal(page.elements.sheet.open, false);
+      page.tap({ mode: 'month' });
+      assert.ok(page.elements.app.innerHTML.includes('class="panel month"'));
+      page.tap({ action: 'widgets' });
+      page.tap({ preview: 'large' });
+      return nextAction(page);
+    }
+  ] });
+  assert.deepEqual(replies.map(r => r.type), ['draft', 'save', 'preview']);
+  assert.deepEqual(previews, ['large']);
+  const { items } = JSON.parse(files.get(cachePath));
+  assert.equal(items.length, 1);
+  assert.equal(items[0].id, replies[0].items[0].id);
+  assert.equal(items[0].title, 'Follow-up');
+});
+
+test('a slow launch request never holds the first local draft until the network responds', async () => {
+  const files = new Map();
+  const slow = Promise.withResolvers();
+  const { requests } = await run({
+    files, signedIn: true, slowPull: true,
+    onRequest: ({ changes }, n) => n === 1 ? slow.promise : { items: changes, serverTime: 16 },
+    actions: [
+      page => { page.tap({action:'new'}); return nextAction(page); },
+      page => {
+        const saved = JSON.parse(files.get(cachePath));
+        assert.equal(saved.items[0].title, '');
+        assert.deepEqual(saved.pending, [saved.items[0].id]);
+        slow.resolve({ items: [], serverTime: 15 });
+        page.input('content', 'typing');
+        page.advance(450);
+        return nextAction(page);
+      }
+    ]
+  });
+  assert.equal(JSON.parse(requests.at(-1).body).changes[0].content, 'typing');
+  assert.deepEqual(JSON.parse(files.get(cachePath)).pending, []);
+});
+
+test('remote deletion leaves the text available to copy and Done exits without reviving it', async () => {
+  const files = localCache(task);
+  const { requests } = await run({
+    files, signedIn: true, queryParameters: { action: 'item', id: task.id },
+    onPresent(page) { page.input('content', 'draft to copy'); },
+    remoteItems: [{ ...task, updatedAt: 50, deletedAt: 50 }],
+    actions: [page => {
+      assert.equal(page.elements.content.value, 'draft to copy');
+      assert.match(page.elements.formError.textContent, /Deleted/);
+      page.tap({ action: 'save' });
+      assert.equal(page.elements.sheet.open, false);
+      return { type: 'preview', family: 'small' };
+    }]
+  });
+  assert.equal(requests.length, 1);
+  assert.equal(JSON.parse(files.get(cachePath)).items[0].deletedAt, 50);
 });

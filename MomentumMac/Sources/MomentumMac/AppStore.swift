@@ -19,7 +19,7 @@ final class AppStore {
     var viewMode: ViewMode = .month
     var language: AppLanguage {
         didSet {
-            UserDefaults.standard.set(language.rawValue, forKey: "momentum.language")
+            preferences.set(language.rawValue, forKey: "momentum.language")
         }
     }
     var l10n: L10n { L10n(lang: language) }
@@ -38,12 +38,16 @@ final class AppStore {
     var lastSyncTime: Date? = nil
     var lastSyncMessage: String = ""
 
-    private let db = LocalDatabase()
-    private let syncClient = SyncClient()
-    private var debounceTask: Task<Void, Never>?
+    private let db: LocalDatabase
+    private let syncClient: SyncClient
+    private let preferences: UserDefaults
+    private var unsaved: [String: MomentumItem] = [:]
+    private var scheduledPush: Task<Void, Never>?
     private var periodicSyncTask: Task<Void, Never>?
     private var isSyncInFlight = false
     private var needsFollowUpSync = false
+    private var needsFullPull = true
+    private var lastFullPull: Date?
 
     var isSignedIn: Bool {
         !authToken.isEmpty && !serverURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -64,51 +68,82 @@ final class AppStore {
         return items.first
     }
 
-    init() {
-        let savedLang = UserDefaults.standard.string(forKey: "momentum.language") ?? AppLanguage.system.rawValue
+    init(db: LocalDatabase = LocalDatabase(), syncClient: SyncClient = SyncClient(),
+         preferences: UserDefaults = .standard) {
+        self.db = db
+        self.syncClient = syncClient
+        self.preferences = preferences
+        let savedLang = preferences.string(forKey: "momentum.language") ?? AppLanguage.system.rawValue
         self.language = AppLanguage(rawValue: savedLang) ?? .system
-        let savedURL = UserDefaults.standard.string(forKey: "momentum.serverURL") ?? ""
+        let savedURL = preferences.string(forKey: "momentum.serverURL") ?? ""
         self.serverURL = savedURL.isEmpty ? Self.defaultServerURL : savedURL
-        self.accountEmail = UserDefaults.standard.string(forKey: "momentum.accountEmail") ?? ""
-        self.accountName = UserDefaults.standard.string(forKey: "momentum.accountName") ?? ""
-        self.authToken = UserDefaults.standard.string(forKey: "momentum.authToken") ?? ""
+        self.accountEmail = preferences.string(forKey: "momentum.accountEmail") ?? ""
+        self.accountName = preferences.string(forKey: "momentum.accountName") ?? ""
+        self.authToken = preferences.string(forKey: "momentum.authToken") ?? ""
 
-        loadFromLocalDB()
-        if db.fetchAllCount() == 0 && !isSignedIn {
-            seedWelcomeItems()
-        }
-        if selectedId == nil {
+        do {
+            items = try db.fetchActiveItems()
+            if !isSignedIn, try db.fetchAllCount() == 0 {
+                try seedWelcomeItems()
+            }
             selectedId = items.first?.id
+        } catch {
+            reportError(error)
         }
         if isSignedIn {
-            syncState = .synced
             Task { await syncNow() }
         }
         startPeriodicAutoSync()
     }
 
-    private func nowMs() -> Int64 {
-        Int64(Date().timeIntervalSince1970 * 1000)
+    // A second keystroke can arrive within the same millisecond. Each local
+    // revision must have a distinct timestamp even if the clock moves back.
+    private func nowMs(after previous: Int64 = 0) -> Int64 {
+        max(Int64(Date().timeIntervalSince1970 * 1000), previous == .max ? previous : previous + 1)
     }
 
-    private func loadFromLocalDB() {
-        items = db.fetchActiveItems()
+    private func reportError(_ error: Error) {
+        lastSyncMessage = error.localizedDescription
+        syncState = .error(lastSyncMessage)
+    }
+
+    private func persistEdits(_ changes: [MomentumItem]) {
+        for item in changes { unsaved[item.id] = item }
+        do {
+            try flushEdits()
+        } catch {
+            reportError(error)
+        }
+        scheduleSync()
+    }
+
+    // Keep the latest in-memory drafts on a transient SQLite write failure.
+    // Never replace them with a fetched snapshot before retrying the write.
+    private func flushEdits() throws {
+        guard !unsaved.isEmpty else { return }
+        try db.saveLocal(Array(unsaved.values))
+        unsaved.removeAll()
     }
 
     private func startPeriodicAutoSync() {
-        periodicSyncTask?.cancel()
         periodicSyncTask = Task { [weak self] in
+            var backgroundTicks = 0
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 20_000_000_000) // every 20s silently in background
+                try? await Task.sleep(for: .seconds(4))
                 guard !Task.isCancelled, let self else { break }
+                if NSApp?.isActive == false {
+                    backgroundTicks += 1
+                    if backgroundTicks < 5 { continue }
+                }
+                backgroundTicks = 0
                 if self.isSignedIn {
-                    await self.syncNow()
+                    await self.syncNow(fullPull: false)
                 }
             }
         }
     }
 
-    private func seedWelcomeItems() {
+    private func seedWelcomeItems() throws {
         let today = DateHelper.today()
         let t = nowMs()
         let samples: [MomentumItem] = [
@@ -187,9 +222,8 @@ final class AppStore {
                 deletedAt: nil
             )
         ]
-        db.upsertBatch(samples)
-        loadFromLocalDB()
-        selectedId = items.first?.id
+        try db.saveLocal(samples)
+        items = samples
     }
 
     // MARK: - CRUD & Custom Reordering
@@ -217,8 +251,7 @@ final class AppStore {
         items.insert(item, at: 0)
         selectedId = item.id
         dayScope = nil
-        db.upsert(item)
-        scheduleSync()
+        persistEdits([item])
         return item
     }
 
@@ -229,10 +262,10 @@ final class AppStore {
         if copy.endDate < copy.startDate {
             copy.endDate = copy.startDate
         }
-        copy.updatedAt = nowMs()
+        guard copy != items[idx] else { return }
+        copy.updatedAt = nowMs(after: items[idx].updatedAt)
         items[idx] = copy
-        db.upsert(copy)
-        scheduleSync()
+        persistEdits([copy])
     }
 
     func toggleDone(_ id: String) {
@@ -242,16 +275,15 @@ final class AppStore {
     func deleteItem(_ id: String) {
         guard let idx = items.firstIndex(where: { $0.id == id }) else { return }
         var tombstone = items[idx]
-        let t = nowMs()
+        let t = nowMs(after: tombstone.updatedAt)
         tombstone.updatedAt = t
         tombstone.deletedAt = t
-        db.upsert(tombstone)
+        persistEdits([tombstone])
         items.remove(at: idx)
         if selectedId == id {
             selectedId = items.first?.id
             dayScope = nil
         }
-        scheduleSync()
     }
 
     @discardableResult
@@ -286,30 +318,28 @@ final class AppStore {
             newOrder = 1000.0
         }
 
-        let t = nowMs()
         if let p = prevOrder, let n = nextOrder, abs(n - p) < 0.0001 {
             for i in items.indices {
                 items[i].sortOrder = Double((i + 1) * 1000)
-                items[i].updatedAt = t
+                items[i].updatedAt = nowMs(after: items[i].updatedAt)
             }
-            db.upsertBatch(items)
+            persistEdits(items)
         } else {
             moving.sortOrder = newOrder
-            moving.updatedAt = t
+            moving.updatedAt = nowMs(after: moving.updatedAt)
             items[insertAt] = moving
-            db.upsert(moving)
+            persistEdits([moving])
         }
-        scheduleSync()
         return true
     }
 
     // MARK: - Auth (GitHub OAuth + Email/Password) & Async Auto-Sync
 
     func persistCredentials() {
-        UserDefaults.standard.set(serverURL, forKey: "momentum.serverURL")
-        UserDefaults.standard.set(accountEmail, forKey: "momentum.accountEmail")
-        UserDefaults.standard.set(accountName, forKey: "momentum.accountName")
-        UserDefaults.standard.set(authToken, forKey: "momentum.authToken")
+        preferences.set(serverURL, forKey: "momentum.serverURL")
+        preferences.set(accountEmail, forKey: "momentum.accountEmail")
+        preferences.set(accountName, forKey: "momentum.accountName")
+        preferences.set(authToken, forKey: "momentum.authToken")
     }
 
     func openGitHubLogin(server: String) {
@@ -338,7 +368,6 @@ final class AppStore {
             serverURL = srv
         }
         persistCredentials()
-        db.setMeta("lastSyncedAt", value: "0")
         NSApplication.shared.activate(ignoringOtherApps: true)
         Task { await syncNow() }
     }
@@ -350,7 +379,6 @@ final class AppStore {
         accountName = res.user.email.components(separatedBy: "@").first ?? res.user.email
         authToken = res.token
         persistCredentials()
-        db.setMeta("lastSyncedAt", value: "0")
         await syncNow()
     }
 
@@ -361,11 +389,15 @@ final class AppStore {
         accountName = res.user.email.components(separatedBy: "@").first ?? res.user.email
         authToken = res.token
         persistCredentials()
-        db.setMeta("lastSyncedAt", value: "0")
         await syncNow()
     }
 
     func logout() {
+        scheduledPush?.cancel()
+        scheduledPush = nil
+        needsFollowUpSync = false
+        needsFullPull = true
+        lastFullPull = nil
         authToken = ""
         accountEmail = ""
         accountName = ""
@@ -375,69 +407,77 @@ final class AppStore {
         lastSyncMessage = ""
     }
 
-    func scheduleSync() {
-        guard isSignedIn else { return }
-        debounceTask?.cancel()
-        debounceTask = Task {
-            try? await Task.sleep(nanoseconds: 800_000_000) // 0.8s debounced async push
-            guard !Task.isCancelled else { return }
-            await syncNow()
+    // The first edit starts the timer. Further typing updates the same pending
+    // rows without pushing the deadline back or cancelling an active upload.
+    private func scheduleSync() {
+        guard isSignedIn, scheduledPush == nil else { return }
+        scheduledPush = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard !Task.isCancelled, let self else { return }
+            self.scheduledPush = nil
+            await self.syncNow(fullPull: false)
         }
     }
 
-    func syncNow() async {
+    func syncNow(fullPull: Bool = true) async {
         guard isSignedIn else {
             syncState = .localOnly
             return
         }
+        if fullPull { needsFullPull = true }
         if isSyncInFlight {
             needsFollowUpSync = true
             return
         }
-        isSyncInFlight = true
-        syncState = .syncing
 
-        let lastSynced = Int64(db.getMeta("lastSyncedAt") ?? "0") ?? 0
-        let localChanges = db.fetchChangedItems(since: lastSynced)
+        scheduledPush?.cancel()
+        scheduledPush = nil
+        isSyncInFlight = true
+        defer {
+            isSyncInFlight = false
+            if needsFollowUpSync {
+                needsFollowUpSync = false
+                Task { await syncNow(fullPull: false) }
+            }
+        }
         let currentServer = serverURL
         let currentToken = authToken
-
         do {
-            let res = try await syncClient.sync(
-                serverURL: currentServer,
-                token: currentToken,
-                lastSyncedAt: lastSynced,
-                changes: localChanges
+            try flushEdits()
+            let snapshot = try db.syncSnapshot()
+            // Mobile devices can upload edits made before the last response.
+            // Overlap recent deltas and periodically reconcile longer offline gaps.
+            let full = needsFullPull || Date().timeIntervalSince(lastFullPull ?? .distantPast) >= 300
+            let cursor = full || snapshot.cursor < 30_000 ? 0 : snapshot.cursor - 30_000
+            needsFullPull = false
+            if full || !snapshot.changes.isEmpty { syncState = .syncing }
+            let response = try await syncClient.sync(
+                serverURL: currentServer, token: currentToken,
+                lastSyncedAt: cursor, changes: snapshot.changes
             )
-            if !res.items.isEmpty {
-                db.upsertBatch(res.items, lwwOnly: true)
+            guard authToken == currentToken, serverURL == currentServer else { return }
+            try flushEdits()
+            let repaired = try db.applySync(sent: snapshot.changes, received: response.items,
+                                            serverTime: response.serverTime, fullPull: full)
+            // Only a full pull can enqueue a repair. A stale response to the
+            // resulting incremental push cannot start a retry loop.
+            if repaired { needsFollowUpSync = true }
+            if !response.items.isEmpty {
+                let merged = try db.fetchActiveItems()
+                if merged != items { items = merged }
+                if selectedId == nil || !items.contains(where: { $0.id == selectedId }) {
+                    selectedId = items.first?.id
+                    dayScope = nil
+                }
             }
-            let maxItemTs = res.items.map(\.updatedAt).max() ?? 0
-            let nextWatermark = max(lastSynced, max(res.serverTime, maxItemTs))
-            db.setMeta("lastSyncedAt", value: String(nextWatermark))
-
-            let merged = db.fetchActiveItems()
-            if merged != items {
-                items = merged
-            }
-            if selectedId == nil || !items.contains(where: { $0.id == selectedId }) {
-                selectedId = items.first?.id
-            }
+            if full { lastFullPull = Date() }
             syncState = .synced
             lastSyncTime = Date()
-            lastSyncMessage = "已同步"
-        } catch let err as SyncError {
-            syncState = .error(err.localizedDescription)
-            lastSyncMessage = err.localizedDescription
+            lastSyncMessage = l10n.syncedShort
         } catch {
-            syncState = .error(error.localizedDescription)
-            lastSyncMessage = error.localizedDescription
-        }
-
-        isSyncInFlight = false
-        if needsFollowUpSync {
-            needsFollowUpSync = false
-            Task { await syncNow() }
+            guard authToken == currentToken, serverURL == currentServer else { return }
+            if fullPull { needsFullPull = true }
+            reportError(error)
         }
     }
 }

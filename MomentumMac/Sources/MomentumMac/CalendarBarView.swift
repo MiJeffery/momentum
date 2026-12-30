@@ -32,6 +32,7 @@ struct CalendarBarView: View {
     let colWidth: CGFloat
     let coordinateSpaceName: String
     var untitledText: String = "无标题"
+    var arrivalOffset: CGFloat?
 
     @State private var isHovering = false
 
@@ -121,6 +122,13 @@ struct CalendarBarView: View {
             }
         }
         .frame(width: barWidth, height: barHeight)
+        .overlay {
+            if arrivalOffset != nil {
+                shape.strokeBorder(.white.opacity(0.85), lineWidth: 1.5)
+                    .shadow(color: color.opacity(0.8), radius: 6)
+                    .allowsHitTesting(false)
+            }
+        }
         .opacity(segment.task.done ? 0.48 : 1.0)
         .shadow(
             color: isDragging ? Color.black.opacity(0.18) : (isSelected ? color.opacity(0.22) : .clear),
@@ -152,6 +160,10 @@ struct CalendarBarView: View {
             isHovering = hovering
         }
         .animation(.spring(response: 0.22, dampingFraction: 0.92), value: isDragging)
+        .transition(.asymmetric(
+            insertion: arrivalOffset.map { .offset(y: $0).combined(with: .opacity) } ?? .identity,
+            removal: .identity
+        ))
     }
 }
 

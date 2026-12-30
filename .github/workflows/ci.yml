@@ -30,6 +30,8 @@ jobs:
     runs-on: macos-15-intel
     steps:
       - uses: actions/checkout@v7
+      - name: Test Mac sync with isolated SQLite and mock HTTP
+        run: bash MomentumMac/scripts/test-sync.sh
       - name: Compile and sign Momentum.app
         env:
           TARGET_ARCH: arm64

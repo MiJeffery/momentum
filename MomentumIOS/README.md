@@ -14,6 +14,18 @@ Run Momentum right on your iPhone/iPad via [Scriptable](https://scriptable.app/)
 
 **Upgrading from the original JS?** Sync any pending changes in the old script first. This version keeps the local `momentum_cache.json` and leaves the separate iCloud cache untouched. Changes saved only to the iCloud file do not transfer automatically. Sign in with the same Momentum account to retrieve synced tasks.
 
+## Automatic updates
+
+Starting in v1.0.5, opening the script in Scriptable checks the latest stable GitHub release at most once every 30 minutes. The launcher verifies the package against the release asset’s SHA-256 digest and saves the update on the device. The next launch or widget refresh uses it. An offline check or a failed download leaves the installed version available. Widgets never fetch code themselves.
+
+从 v1.0.5 起，在 Scriptable 中打开脚本会自动检查 GitHub 正式版，每 30 分钟最多检查一次。校验成功后，下次打开或小组件刷新时生效。更早版本需先升级一次。
+
+## Editing across devices
+
+Open Momentum on both devices with the same account. Creating a task or note saves it immediately, even when empty. The calendar uploads edits while you type and checks for remote changes about every four seconds in the foreground. **Done** finishes editing. **Delete** removes the item. Offline edits retry on reconnect. Concurrent edits to the same record use the latest timestamp. iOS schedules Home Screen widget refreshes separately.
+
+两端登录同一账号后，新建的空任务和空笔记也会同步。输入中的内容会自动保存，前台约每 4 秒检查一次更新。点「完成」结束编辑，点「删除」才会移除记录。两端同时改同一条记录时按最后更新时间合并。主屏幕小组件由 iOS 安排刷新。
+
 ## Language
 
 Tap the account icon → **Language** → **System**, **简体中文** or **English**. No sign-in is required. Widgets use the same choice on their next refresh.
@@ -64,11 +76,11 @@ Install the script before using the edit or run links. If you rename it, replace
 - **LWW delta sync** with `https://momentum.loomaic.tech` (or your own self-hosted Worker URL).
 - **Day, Week, Month and Notes** with English and Chinese labels and automatic light and dark appearance.
 - **Calendar editing.** Tap a date to see its tasks. Double-tap an empty week or month cell to draft a task for that day. Tap a colored bar to edit dates, color and Markdown.
-- **Task lists.** Tap a circle to mark a task complete. Use **All tasks** to search across dates. In the editor, tap individual checklist rows, then save the changes.
+- **Task lists.** Tap a circle to mark a task complete. Use **All tasks** to search across dates. In the editor, tap individual checklist rows, and the changes save automatically.
 
 ## Development
 
-Edit [`Momentum.js`](./Momentum.js), then regenerate [`Momentum.scriptable`](./Momentum.scriptable) and run the tests from the repository root with Node.js 22.
+Edit [`Momentum.js`](./Momentum.js), set its final `momentumLaunch` version to the next release tag, then regenerate [`Momentum.scriptable`](./Momentum.scriptable) and run the tests from the repository root with Node.js 22.
 
 ```sh
 node MomentumIOS/package.mjs

@@ -6,10 +6,19 @@ private let SQLITE_TRANSIENT = unsafeBitCast(-1, to: sqlite3_destructor_type.sel
 final class LocalDatabase {
     private var db: OpaquePointer?
     private let queue = DispatchQueue(label: "momentum.sqlite.queue")
+    private var setupError: Error?
 
-    init() {
-        openDatabase()
-        createTables()
+    init(path: String? = nil) {
+        do {
+            guard sqlite3_open(path ?? Self.databaseURL().path, &db) == SQLITE_OK else {
+                throw databaseError()
+            }
+            sqlite3_busy_timeout(db, 1000)
+            try execute("PRAGMA journal_mode=WAL")
+            try transaction { try createTables() }
+        } catch {
+            setupError = error
+        }
     }
 
     deinit {
@@ -23,16 +32,48 @@ final class LocalDatabase {
         return dir.appendingPathComponent("momentum.sqlite")
     }
 
-    private func openDatabase() {
-        let path = Self.databaseURL().path
-        if sqlite3_open(path, &db) != SQLITE_OK {
-            print("SQLite open failed: \(String(cString: sqlite3_errmsg(db)))")
-        }
-        sqlite3_exec(db, "PRAGMA journal_mode=WAL;", nil, nil, nil)
+    private func databaseError() -> NSError {
+        let code = sqlite3_errcode(db)
+        return NSError(domain: "Momentum.SQLite", code: Int(code),
+                       userInfo: [NSLocalizedDescriptionKey: String(cString: sqlite3_errstr(code))])
     }
 
-    private func createTables() {
-        let sql = """
+    private func execute(_ sql: String) throws {
+        if let setupError { throw setupError }
+        guard sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK else { throw databaseError() }
+    }
+
+    private func transaction<T>(_ body: () throws -> T) throws -> T {
+        try execute("BEGIN IMMEDIATE")
+        do {
+            let value = try body()
+            try execute("COMMIT")
+            return value
+        } catch {
+            try? execute("ROLLBACK")
+            throw error
+        }
+    }
+
+    private func statement<T>(_ sql: String, _ body: (OpaquePointer) throws -> T) throws -> T {
+        if let setupError { throw setupError }
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK, let stmt else {
+            throw databaseError()
+        }
+        defer { sqlite3_finalize(stmt) }
+        return try body(stmt)
+    }
+
+    private func scalar(_ sql: String) throws -> Int64 {
+        try statement(sql) { stmt in
+            guard sqlite3_step(stmt) == SQLITE_ROW else { throw databaseError() }
+            return sqlite3_column_int64(stmt, 0)
+        }
+    }
+
+    private func createTables() throws {
+        try execute("""
         CREATE TABLE IF NOT EXISTS items (
             id TEXT PRIMARY KEY,
             type TEXT NOT NULL,
@@ -44,7 +85,8 @@ final class LocalDatabase {
             content TEXT NOT NULL DEFAULT '',
             sort_order REAL NOT NULL DEFAULT 0,
             updated_at INTEGER NOT NULL,
-            deleted_at INTEGER
+            deleted_at INTEGER,
+            pending INTEGER NOT NULL DEFAULT 0
         );
         CREATE TABLE IF NOT EXISTS sync_meta (
             key TEXT PRIMARY KEY,
@@ -52,140 +94,130 @@ final class LocalDatabase {
         );
         CREATE INDEX IF NOT EXISTS idx_items_sort ON items (sort_order ASC, updated_at DESC);
         CREATE INDEX IF NOT EXISTS idx_items_updated ON items (updated_at);
-        """
-        sqlite3_exec(db, sql, nil, nil, nil)
+        """)
+        // Recover the legacy outbox just once, before any full pull resets the cursor.
+        if try scalar("SELECT COUNT(*) FROM pragma_table_info('items') WHERE name='pending'") == 0 {
+            try execute("""
+            ALTER TABLE items ADD COLUMN pending INTEGER NOT NULL DEFAULT 0;
+            UPDATE items SET pending = 1
+            WHERE updated_at > COALESCE((SELECT CAST(value AS INTEGER) FROM sync_meta WHERE key='lastSyncedAt'), 0);
+            """)
+        }
+        try execute("CREATE INDEX IF NOT EXISTS idx_items_pending ON items(id) WHERE pending = 1")
     }
 
-    func fetchActiveItems() -> [MomentumItem] {
-        queue.sync {
+    private static let columns = "id, type, title, color, done, start_date, end_date, content, sort_order, updated_at, deleted_at"
+
+    private func readItems(_ filter: String) throws -> [MomentumItem] {
+        try statement("SELECT \(Self.columns) FROM items WHERE \(filter)") { stmt in
             var items: [MomentumItem] = []
-            let sql = """
-            SELECT id, type, title, color, done, start_date, end_date, content, sort_order, updated_at, deleted_at
-            FROM items
-            WHERE deleted_at IS NULL
-            ORDER BY sort_order ASC, updated_at DESC
-            """
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return items }
-            defer { sqlite3_finalize(stmt) }
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                items.append(readItem(stmt))
-            }
-            return items
-        }
-    }
-
-    func fetchAllCount() -> Int {
-        queue.sync {
-            let sql = "SELECT COUNT(*) FROM items"
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return 0 }
-            defer { sqlite3_finalize(stmt) }
-            if sqlite3_step(stmt) == SQLITE_ROW {
-                return Int(sqlite3_column_int(stmt, 0))
-            }
-            return 0
-        }
-    }
-
-    func fetchChangedItems(since timestamp: Int64) -> [MomentumItem] {
-        queue.sync {
-            var items: [MomentumItem] = []
-            let sql = """
-            SELECT id, type, title, color, done, start_date, end_date, content, sort_order, updated_at, deleted_at
-            FROM items
-            WHERE updated_at > ?
-            """
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return items }
-            defer { sqlite3_finalize(stmt) }
-            sqlite3_bind_int64(stmt, 1, timestamp)
-            while sqlite3_step(stmt) == SQLITE_ROW {
-                items.append(readItem(stmt))
-            }
-            return items
-        }
-    }
-
-    func upsert(_ item: MomentumItem) {
-        upsertBatch([item])
-    }
-
-    func upsertBatch(_ items: [MomentumItem], lwwOnly: Bool = false) {
-        guard !items.isEmpty else { return }
-        queue.sync {
-            sqlite3_exec(db, "BEGIN TRANSACTION;", nil, nil, nil)
-            let sql = lwwOnly ? """
-            INSERT INTO items (id, type, title, color, done, start_date, end_date, content, sort_order, updated_at, deleted_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(id) DO UPDATE SET
-                type = excluded.type,
-                title = excluded.title,
-                color = excluded.color,
-                done = excluded.done,
-                start_date = excluded.start_date,
-                end_date = excluded.end_date,
-                content = excluded.content,
-                sort_order = excluded.sort_order,
-                updated_at = excluded.updated_at,
-                deleted_at = excluded.deleted_at
-            WHERE excluded.updated_at >= items.updated_at
-            """ : """
-            INSERT OR REPLACE INTO items (id, type, title, color, done, start_date, end_date, content, sort_order, updated_at, deleted_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """
-
-            var stmt: OpaquePointer?
-            if sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK {
-                for item in items {
-                    sqlite3_reset(stmt)
-                    sqlite3_clear_bindings(stmt)
-                    sqlite3_bind_text(stmt, 1, item.id, -1, SQLITE_TRANSIENT)
-                    sqlite3_bind_text(stmt, 2, item.type.rawValue, -1, SQLITE_TRANSIENT)
-                    sqlite3_bind_text(stmt, 3, item.title, -1, SQLITE_TRANSIENT)
-                    sqlite3_bind_text(stmt, 4, item.color, -1, SQLITE_TRANSIENT)
-                    sqlite3_bind_int(stmt, 5, item.done ? 1 : 0)
-                    sqlite3_bind_text(stmt, 6, item.startDate, -1, SQLITE_TRANSIENT)
-                    sqlite3_bind_text(stmt, 7, item.endDate, -1, SQLITE_TRANSIENT)
-                    sqlite3_bind_text(stmt, 8, item.content, -1, SQLITE_TRANSIENT)
-                    sqlite3_bind_double(stmt, 9, item.sortOrder)
-                    sqlite3_bind_int64(stmt, 10, item.updatedAt)
-                    if let del = item.deletedAt {
-                        sqlite3_bind_int64(stmt, 11, del)
-                    } else {
-                        sqlite3_bind_null(stmt, 11)
-                    }
-                    sqlite3_step(stmt)
+            while true {
+                switch sqlite3_step(stmt) {
+                case SQLITE_ROW: items.append(readItem(stmt))
+                case SQLITE_DONE: return items
+                default: throw databaseError()
                 }
-                sqlite3_finalize(stmt)
             }
-            sqlite3_exec(db, "COMMIT;", nil, nil, nil)
         }
     }
 
-    func getMeta(_ key: String) -> String? {
-        queue.sync {
-            let sql = "SELECT value FROM sync_meta WHERE key = ?"
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return nil }
-            defer { sqlite3_finalize(stmt) }
-            sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT)
-            if sqlite3_step(stmt) == SQLITE_ROW, let cStr = sqlite3_column_text(stmt, 0) {
-                return String(cString: cStr)
-            }
-            return nil
+    func fetchActiveItems() throws -> [MomentumItem] {
+        try queue.sync { try readItems("deleted_at IS NULL ORDER BY sort_order ASC, updated_at DESC") }
+    }
+
+    func fetchAllCount() throws -> Int {
+        try queue.sync { Int(try scalar("SELECT COUNT(*) FROM items")) }
+    }
+
+    func syncSnapshot() throws -> (cursor: Int64, changes: [MomentumItem]) {
+        try queue.sync {
+            let cursor = try scalar("SELECT COALESCE((SELECT value FROM sync_meta WHERE key='lastSyncedAt'), 0)")
+            return (cursor, try readItems("pending = 1"))
         }
     }
 
-    func setMeta(_ key: String, value: String) {
-        queue.sync {
-            let sql = "INSERT OR REPLACE INTO sync_meta (key, value) VALUES (?, ?)"
-            var stmt: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return }
-            defer { sqlite3_finalize(stmt) }
-            sqlite3_bind_text(stmt, 1, key, -1, SQLITE_TRANSIENT)
-            sqlite3_bind_text(stmt, 2, value, -1, SQLITE_TRANSIENT)
-            sqlite3_step(stmt)
+    func saveLocal(_ items: [MomentumItem]) throws {
+        guard !items.isEmpty else { return }
+        try queue.sync {
+            try transaction { try write(items, local: true) }
+        }
+    }
+
+    // All three steps must commit together. An edit made during the request has
+    // a newer revision and keeps its pending flag, including a local deletion.
+    @discardableResult
+    func applySync(sent: [MomentumItem], received: [MomentumItem], serverTime: Int64,
+                   fullPull: Bool = false) throws -> Bool {
+        try queue.sync {
+            try transaction {
+                if !sent.isEmpty {
+                    try statement("UPDATE items SET pending = 0 WHERE id = ? AND updated_at = ?") { stmt in
+                        for item in sent {
+                            sqlite3_reset(stmt)
+                            sqlite3_bind_text(stmt, 1, item.id, -1, SQLITE_TRANSIENT)
+                            sqlite3_bind_int64(stmt, 2, item.updatedAt)
+                            guard sqlite3_step(stmt) == SQLITE_DONE else { throw databaseError() }
+                        }
+                    }
+                }
+                try write(received, local: false)
+                // Old clients could advance their cursor past a local change.
+                // Requeue only IDs the server returned with an older revision.
+                // This includes tombstones that are absent from the visible list.
+                var repaired = false
+                if fullPull && !received.isEmpty {
+                    try statement("UPDATE items SET pending = 1 WHERE id = ? AND updated_at > ? AND pending = 0") { stmt in
+                        for remote in received {
+                            sqlite3_reset(stmt)
+                            sqlite3_bind_text(stmt, 1, remote.id, -1, SQLITE_TRANSIENT)
+                            sqlite3_bind_int64(stmt, 2, remote.updatedAt)
+                            guard sqlite3_step(stmt) == SQLITE_DONE else { throw databaseError() }
+                            if sqlite3_changes(db) > 0 { repaired = true }
+                        }
+                    }
+                }
+                try statement("INSERT OR REPLACE INTO sync_meta(key, value) VALUES ('lastSyncedAt', ?)") { stmt in
+                    sqlite3_bind_int64(stmt, 1, serverTime)
+                    guard sqlite3_step(stmt) == SQLITE_DONE else { throw databaseError() }
+                }
+                return repaired
+            }
+        }
+    }
+
+    private func write(_ items: [MomentumItem], local: Bool) throws {
+        guard !items.isEmpty else { return }
+        let sql = """
+        INSERT INTO items (\(Self.columns), pending)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            type = excluded.type, title = excluded.title, color = excluded.color, done = excluded.done,
+            start_date = excluded.start_date, end_date = excluded.end_date, content = excluded.content,
+            sort_order = excluded.sort_order, updated_at = excluded.updated_at, deleted_at = excluded.deleted_at,
+            pending = excluded.pending
+        WHERE excluded.pending = 1 OR (items.pending = 0 AND excluded.updated_at >= items.updated_at)
+        """
+        try statement(sql) { stmt in
+            for item in items {
+                sqlite3_reset(stmt)
+                sqlite3_bind_text(stmt, 1, item.id, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(stmt, 2, item.type.rawValue, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(stmt, 3, item.title, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(stmt, 4, item.color, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_int(stmt, 5, item.done ? 1 : 0)
+                sqlite3_bind_text(stmt, 6, item.startDate, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(stmt, 7, item.endDate, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_text(stmt, 8, item.content, -1, SQLITE_TRANSIENT)
+                sqlite3_bind_double(stmt, 9, item.sortOrder)
+                sqlite3_bind_int64(stmt, 10, item.updatedAt)
+                if let del = item.deletedAt {
+                    sqlite3_bind_int64(stmt, 11, del)
+                } else {
+                    sqlite3_bind_null(stmt, 11)
+                }
+                sqlite3_bind_int(stmt, 12, local ? 1 : 0)
+                guard sqlite3_step(stmt) == SQLITE_DONE else { throw databaseError() }
+            }
         }
     }
 
