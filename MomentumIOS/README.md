@@ -32,9 +32,15 @@ Tap **Widgets** at the top of the calendar for a native preview using your own t
 
 1. Touch and hold an empty area of the Home Screen, then tap **Edit** → **Add Widget**.
 2. Search for **Scriptable**, choose a size, and tap **Add Widget**.
-3. Touch and hold the widget, tap **Edit Widget**, and set **Script** to the imported Momentum script.
+3. Touch and hold the widget, tap **Edit Widget**, select your imported Momentum script, and set **When Interacting** to **Run Script**.
 
 If you have multiple copies, choose the one with the new calendar. Tap a task on the medium or large widget to edit it, or tap **+** to add a task. iOS controls when the Home Screen refreshes.
+
+## Home Screen icon
+
+In Shortcuts, create a shortcut named **Momentum**. Add Scriptable’s **Run Script** action, select the same script as the widget and enable **Open When Run**. Choose a blue checklist icon, then select **Add to Home Screen**.
+
+在「快捷指令」中新建 **Momentum**，添加 Scriptable 的「运行脚本」，选择与小组件相同的脚本，开启「运行时打开」。选蓝色清单图标，再点「添加到主屏幕」。
 
 ## Manual setup
 

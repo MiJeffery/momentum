@@ -253,34 +253,8 @@ function widgetRing(done, total) {
   return ctx.getImage();
 }
 
-function widgetWeek(widget, tasks, today, weekday, labels, text, colors) {
+function widgetWeek(widget, tasks, today, weekday, labels, colors) {
   const days = Array.from({ length: 7 }, (_, i) => addDays(today, i - weekday));
-  const header = widget.addStack();
-  header.layoutHorizontally();
-  for (let i = 0; i < days.length; i++) {
-    const selected = days[i] === today;
-    header.addSpacer();
-    const cell = header.addStack();
-    cell.layoutVertically();
-    cell.size = new Size(32, 42);
-    if (selected) {
-      cell.backgroundColor = new Color(COLOR_HEX.blue, 0.12);
-      cell.cornerRadius = 10;
-    }
-    cell.addSpacer();
-    const day = cell.addStack();
-    day.addSpacer();
-    text(day, labels[i], Font.mediumSystemFont(10), selected ? colors.blue : colors.secondary);
-    day.addSpacer();
-    cell.addSpacer(2);
-    const date = cell.addStack();
-    date.addSpacer();
-    text(date, String(Number(days[i].slice(-2))), Font.semiboldSystemFont(15), selected ? colors.blue : colors.primary);
-    date.addSpacer();
-    cell.addSpacer();
-    header.addSpacer();
-  }
-
   // Clip to Monday–Sunday, then pack overlapping segments into separate lanes.
   // As on the Mac, earlier tasks in the user's sort order get the first lane.
   const lanes = [[], [], []];
@@ -293,23 +267,41 @@ function widgetWeek(widget, tasks, today, weekday, labels, text, colors) {
     if (lane) lane.push({ start, end, task });
   }
   const count = lanes.filter(row => row.length).length;
-  if (!count) return;
+
+  // Scale the labels, dates and bars together. Nested widget stacks can truncate
+  // even two-digit dates when iOS distributes the available horizontal space.
+  const column = 50;
+  const barsTop = 52;
   const ctx = new DrawContext();
-  ctx.size = new Size(350, count * 9);
+  ctx.size = new Size(column * days.length, barsTop + count * 9);
   ctx.respectScreenScale = true;
   ctx.opaque = false;
+  ctx.setTextAlignedCenter();
+  days.forEach((date, i) => {
+    const x = column * i;
+    const selected = date === today;
+    ctx.setFont(Font.mediumSystemFont(12));
+    ctx.setTextColor(selected ? colors.blue : colors.secondary);
+    ctx.drawTextInRect(labels[i], new Rect(x, 0, column, 17));
+    if (selected) {
+      ctx.setFillColor(new Color(COLOR_HEX.blue));
+      ctx.fillEllipse(new Rect(x + column / 2 - 14, 18, 28, 28));
+    }
+    ctx.setFont(Font.semiboldSystemFont(16));
+    ctx.setTextColor(selected ? new Color('#FFFFFF') : colors.primary);
+    ctx.drawTextInRect(String(Number(date.slice(-2))), new Rect(x, 22, column, 24));
+  });
   lanes.forEach((lane, i) => {
     for (const { start, end, task } of lane) {
       const path = new Path();
-      const left = 50 * start + (task.startDate < days[0] ? 0 : 3);
-      const right = 50 * (end + 1) - (task.endDate > days[6] ? 0 : 3);
-      path.addRoundedRect(new Rect(left, i * 9, right - left, 6), 3, 3);
+      const left = column * start + (task.startDate < days[0] ? 0 : 3);
+      const right = column * (end + 1) - (task.endDate > days[6] ? 0 : 3);
+      path.addRoundedRect(new Rect(left, barsTop + i * 9, right - left, 6), 3, 3);
       ctx.addPath(path);
       ctx.setFillColor(new Color(COLOR_HEX[task.color] || COLOR_HEX.blue, task.done ? 0.24 : 0.9));
       ctx.fillPath();
     }
   });
-  widget.addSpacer(5);
   widget.addImage(ctx.getImage());
 }
 
@@ -399,7 +391,7 @@ function buildWidget(cache, family = config.widgetFamily || 'medium') {
   }
   if (large) {
     widget.addSpacer(11);
-    widgetWeek(widget, tasks, today, weekday, names, text, colors);
+    widgetWeek(widget, tasks, today, weekday, names, colors);
   }
   widget.addSpacer(large ? 10 : 7);
   divider();

@@ -43,7 +43,7 @@ async function run({
   const labels = [];
   const links = [];
   const cloudCalls = [];
-  const result = { requests, labels, links, bars: [], previews: [], replies: [], events: [], completed: 0 };
+  const result = { requests, labels, links, bars: [], weekText: [], previews: [], replies: [], events: [], completed: 0 };
   function unavailable(method) {
     cloudCalls.push(method);
     throw new Error(`iCloud unavailable: ${method}`);
@@ -182,6 +182,13 @@ async function run({
     async presentLarge() { result.previews.push('large'); }
   }
   class DrawContext {
+    setTextAlignedCenter() { this.centered = true; }
+    setFont() {}
+    setTextColor() {}
+    drawTextInRect(text, rect) {
+      result.weekText.push({ text, rect, size: this.size, centered: this.centered });
+      labels.push(text);
+    }
     setFillColor() {}
     fillEllipse() {}
     addPath() {}
@@ -200,6 +207,9 @@ async function run({
   class Rect {
     constructor(x, y, width, height) { Object.assign(this, { x, y, width, height }); }
   }
+  class Size {
+    constructor(width, height) { Object.assign(this, { width, height }); }
+  }
   class Color { static dynamic() {} }
   const Font = {
     systemFont() {}, boldSystemFont() {}, mediumSystemFont() {},
@@ -212,7 +222,7 @@ async function run({
   const URLScheme = { forRunningScript: () => `scriptable:///run?scriptName=${encodeURIComponent(name)}` };
   await script.runInNewContext({
     FileManager, Keychain, Request, Alert, Timer, UITable, UITableRow, Color, Font, WebView, ListWidget, Script, URLScheme,
-    DrawContext, Path, Rect, Size: class {}, Point: class {},
+    DrawContext, Path, Rect, Size, Point: class {},
     Device: { language: () => language },
     args: { queryParameters },
     config: { runsInWidget: !!family, widgetFamily: family }
@@ -429,6 +439,33 @@ test('a full widget limits rows, reports overflow and excludes notes and deleted
     assert.ok(!labels.includes(task.title));
     assert.equal(labels.filter(text => text.startsWith('Task ')).length, count);
     if (family !== 'small') assert.ok(labels.includes(`+${tasks.length - count} more`));
+  }
+});
+
+test('large widget keeps seven full weekday and date columns with or without tasks', async () => {
+  for (const language of ['en', 'zh']) {
+    const days = language === 'zh' ? [...'一二三四五六日'] : ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    for (const files of [localCache(), localCache(task)]) {
+      const { weekText } = await run({ family: 'large', files, language });
+      assert.equal(weekText.length, 14);
+      for (const { rect, size, centered } of weekText) {
+        assert.equal(centered, true);
+        assert.equal(size.width, 350);
+        assert.ok(rect.width >= 40 && rect.width <= size.width / 7);
+        assert.ok(rect.x >= 0 && rect.x + rect.width <= size.width);
+        assert.ok(rect.height > 0 && rect.y >= 0 && rect.y + rect.height <= size.height);
+      }
+      const dates = weekText.filter(({ text }) => /^(?:0?[1-9]|[12]\d|3[01])$/.test(text));
+      assert.equal(new Set(dates.map(({ text }) => Number(text))).size, 7);
+      const center = ({ rect }) => rect.x + rect.width / 2;
+      days.forEach((day, i) => {
+        const label = weekText.find(({ text }) => text === day);
+        assert.ok(label, day);
+        assert.equal(center(label), 25 + 50 * i);
+        const date = dates.find(entry => center(entry) === center(label));
+        assert.ok(date && date.rect.y > label.rect.y, day);
+      });
+    }
   }
 });
 
